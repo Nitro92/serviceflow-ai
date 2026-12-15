@@ -26,6 +26,9 @@ function createDependencies() {
     async setConversationState() {},
     async clearConversationState() {},
     async updateCustomerPhone() {},
+    async updateServiceRequestStatus() {
+      return null;
+    },
   };
 
   return {
@@ -34,6 +37,25 @@ function createDependencies() {
     telegramApi: "https://telegram.test/bot",
     async sendTelegramMessage(api, chatId, text, options) {
       messages.push({ api, chatId, text, options });
+      return { ok: true };
+    },
+    async answerTelegramCallback(api, callbackId, text) {
+      messages.push({ api, callbackId, text, callback: true });
+      return { ok: true };
+    },
+    async editTelegramReplyMarkup(
+      api,
+      chatId,
+      messageId,
+      replyMarkup
+    ) {
+      messages.push({
+        api,
+        chatId,
+        messageId,
+        replyMarkup,
+        edit: true,
+      });
       return { ok: true };
     },
   };
@@ -134,6 +156,80 @@ test("valid request is saved and admin is notified", async () => {
     dependencies.messages[1].text,
     /Hyundai Equus/
   );
+  assert.equal(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[0][0]
+      .text,
+    "✅ Принять"
+  );
+});
+
+test("admin can accept a new request", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.updateServiceRequestStatus = async () => ({
+    id: 42,
+    status: "accepted",
+    customer_telegram_user_id: "200",
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      update_id: 2,
+      callback_query: {
+        id: "callback-1",
+        data: "request:42:accepted",
+        from: { id: 999 },
+        message: {
+          message_id: 55,
+          chat: { id: 999 },
+        },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.deepEqual(result, {
+    handled: true,
+    action: "request_status_updated",
+    requestId: 42,
+    status: "accepted",
+  });
+  assert.equal(dependencies.messages.length, 3);
+  assert.match(dependencies.messages[2].text, /принята автосервисом/);
+  assert.equal(
+    dependencies.messages[1].replyMarkup.inline_keyboard[0][0].text,
+    "🔧 В работу"
+  );
+});
+
+test("non-admin callback is denied", async () => {
+  const dependencies = createDependencies();
+  const result = await handleTelegramUpdate(
+    {
+      update_id: 3,
+      callback_query: {
+        id: "callback-2",
+        data: "request:42:accepted",
+        from: { id: 200 },
+        message: {
+          message_id: 56,
+          chat: { id: 200 },
+        },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "admin_action_denied");
 });
 
 test("request button starts a guided request", async () => {

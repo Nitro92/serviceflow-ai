@@ -4,6 +4,7 @@ import {
   formatRequestPreview,
   formatRequestConfirmation,
   formatServiceList,
+  formatStatusNotification,
   parseCommand,
   validateProblemText,
   validatePhone,
@@ -15,9 +16,14 @@ import {
   listActiveServices,
   setConversationState,
   updateCustomerPhone,
+  updateServiceRequestStatus,
   upsertCustomer,
 } from "./repository.js";
-import { sendTelegramMessage } from "./telegram.js";
+import {
+  answerTelegramCallback,
+  editTelegramReplyMarkup,
+  sendTelegramMessage,
+} from "./telegram.js";
 
 const defaultRepository = {
   clearConversationState,
@@ -26,6 +32,7 @@ const defaultRepository = {
   listActiveServices,
   setConversationState,
   updateCustomerPhone,
+  updateServiceRequestStatus,
   upsertCustomer,
 };
 
@@ -85,24 +92,114 @@ const confirmationMenu = {
   },
 };
 
+function adminStatusMenu(requestId, status = "new") {
+  const actions = {
+    new: [
+      [
+        { text: "✅ Принять", callback_data: `request:${requestId}:accepted` },
+        { text: "❌ Отклонить", callback_data: `request:${requestId}:cancelled` },
+      ],
+    ],
+    accepted: [
+      [{ text: "🔧 В работу", callback_data: `request:${requestId}:in_progress` }],
+      [{ text: "❌ Отклонить", callback_data: `request:${requestId}:cancelled` }],
+    ],
+    in_progress: [
+      [{ text: "🏁 Завершить", callback_data: `request:${requestId}:completed` }],
+      [{ text: "❌ Отменить", callback_data: `request:${requestId}:cancelled` }],
+    ],
+  };
+
+  return { inline_keyboard: actions[status] || [] };
+}
+
 export async function handleTelegramUpdate(
   update,
   env,
   dependencies = {}
 ) {
+  const callback = update?.callback_query;
+  const repository =
+    dependencies.repository || defaultRepository;
+  const send =
+    dependencies.sendTelegramMessage || sendTelegramMessage;
+  const answerCallback =
+    dependencies.answerTelegramCallback || answerTelegramCallback;
+  const editReplyMarkup =
+    dependencies.editTelegramReplyMarkup || editTelegramReplyMarkup;
+  const telegramApi =
+    dependencies.telegramApi ||
+    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+
+  if (callback) {
+    const callbackChatId = callback.message?.chat?.id;
+    const match = String(callback.data || "").match(
+      /^request:(\d+):(accepted|in_progress|completed|cancelled)$/
+    );
+
+    if (
+      !match ||
+      !env.ADMIN_CHAT_ID ||
+      String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
+    ) {
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        "Действие недоступно"
+      );
+      return { handled: true, action: "admin_action_denied" };
+    }
+
+    const requestId = Number(match[1]);
+    const nextStatus = match[2];
+    const serviceRequest =
+      await repository.updateServiceRequestStatus(
+        env.DB,
+        requestId,
+        nextStatus
+      );
+
+    if (!serviceRequest) {
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        "Статус уже изменён или действие недоступно"
+      );
+      return { handled: true, action: "status_transition_rejected" };
+    }
+
+    await answerCallback(
+      telegramApi,
+      callback.id,
+      "Статус обновлён"
+    );
+    await editReplyMarkup(
+      telegramApi,
+      callbackChatId,
+      callback.message.message_id,
+      adminStatusMenu(requestId, nextStatus)
+    );
+    await send(
+      telegramApi,
+      serviceRequest.customer_telegram_user_id,
+      formatStatusNotification(requestId, nextStatus),
+      mainMenu
+    );
+
+    return {
+      handled: true,
+      action: "request_status_updated",
+      requestId,
+      status: nextStatus,
+    };
+  }
+
   const message = update?.message;
 
   if (!message?.chat?.id || !message?.from?.id) {
     return { handled: false };
   }
 
-  const repository =
-    dependencies.repository || defaultRepository;
-  const send =
-    dependencies.sendTelegramMessage || sendTelegramMessage;
-  const telegramApi =
-    dependencies.telegramApi ||
-    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
   const chatId = message.chat.id;
   const command = parseCommand(message.text);
   const text = String(message.text || "").trim();
@@ -147,7 +244,8 @@ export async function handleTelegramUpdate(
             phone: phone || customer.phone,
           },
           problemText
-        )
+        ),
+        { reply_markup: adminStatusMenu(requestId) }
       );
     }
 

@@ -152,6 +152,20 @@ export function formatRequestPreview(problemText, phone) {
   ].join("\n");
 }
 
+export function formatStatusNotification(requestId, status) {
+  const labels = {
+    accepted: "✅ Заявка принята автосервисом",
+    in_progress: "🔧 Автомобиль принят в работу",
+    completed: "🏁 Работы по заявке завершены",
+    cancelled: "❌ Заявка отклонена автосервисом",
+  };
+
+  return [
+    labels[status] || "Статус заявки изменён",
+    `Заявка: #${requestId}`,
+  ].join("\n");
+}
+
 export function buildHelpText() {
   return [
     "🚗 ServiceFlow AI",

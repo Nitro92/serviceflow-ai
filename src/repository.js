@@ -89,6 +89,48 @@ export async function updateCustomerPhone(db, customerId, phone) {
     .run();
 }
 
+export async function updateServiceRequestStatus(
+  db,
+  requestId,
+  nextStatus
+) {
+  const result = await db
+    .prepare(
+      `UPDATE service_requests
+       SET status = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND (
+           (status = 'new' AND ? IN ('accepted', 'cancelled'))
+           OR (status = 'accepted' AND ? IN ('in_progress', 'cancelled'))
+           OR (status = 'in_progress' AND ? IN ('completed', 'cancelled'))
+         )`
+    )
+    .bind(
+      nextStatus,
+      requestId,
+      nextStatus,
+      nextStatus,
+      nextStatus
+    )
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+
+  return db
+    .prepare(
+      `SELECT
+         r.id,
+         r.status,
+         r.problem_text,
+         c.telegram_user_id AS customer_telegram_user_id
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
+}
+
 export async function getConversationState(
   db,
   telegramUserId
