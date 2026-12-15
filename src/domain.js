@@ -1,0 +1,134 @@
+export const REQUEST_STATUSES = Object.freeze([
+  "new",
+  "accepted",
+  "in_progress",
+  "completed",
+  "cancelled",
+]);
+
+export function normalizeText(value) {
+  return String(value || "")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+export function parseCommand(value) {
+  const text = normalizeText(value);
+
+  if (!text) {
+    return { type: "empty" };
+  }
+
+  const match = text.match(/^\/([a-z_]+)(?:@[a-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
+
+  if (!match) {
+    return { type: "message", text };
+  }
+
+  const name = match[1].toLowerCase();
+  const payload = normalizeText(match[2]);
+
+  if (name === "start" || name === "help") {
+    return { type: "help" };
+  }
+
+  if (name === "services") {
+    return { type: "services" };
+  }
+
+  if (name === "request") {
+    return { type: "request", problemText: payload };
+  }
+
+  return { type: "unknown", name };
+}
+
+export function validateProblemText(value) {
+  const text = normalizeText(value);
+
+  if (text.length < 10) {
+    return {
+      ok: false,
+      message:
+        "Опишите проблему подробнее — минимум 10 символов.\n" +
+        "Например: /request появился стук в передней подвеске",
+    };
+  }
+
+  if (text.length > 1000) {
+    return {
+      ok: false,
+      message: "Описание слишком длинное. Максимум — 1000 символов.",
+    };
+  }
+
+  return { ok: true, value: text };
+}
+
+export function formatServiceList(services) {
+  if (!Array.isArray(services) || services.length === 0) {
+    return "Список услуг пока не заполнен.";
+  }
+
+  const lines = services.map((service, index) => {
+    const price = Number(service.price_from);
+    const hasPrice =
+      service.price_from !== null &&
+      service.price_from !== undefined &&
+      service.price_from !== "" &&
+      Number.isFinite(price);
+    const priceText = hasPrice
+      ? `от ${price.toLocaleString("ru-RU")} ₽`
+      : "цена по запросу";
+
+    return `${index + 1}. ${service.name} — ${priceText}`;
+  });
+
+  return [
+    "🔧 Услуги автосервиса",
+    "",
+    ...lines,
+    "",
+    "Цены демонстрационные и не являются офертой.",
+  ].join("\n");
+}
+
+export function formatRequestConfirmation(requestId) {
+  return [
+    "✅ Заявка принята",
+    "",
+    `Номер: #${requestId}`,
+    "Администратор изучит описание и свяжется с вами.",
+  ].join("\n");
+}
+
+export function formatAdminRequest(requestId, customer, problemText) {
+  const username = customer.username
+    ? `@${customer.username}`
+    : "не указан";
+
+  return [
+    "🚗 Новая заявка",
+    `Номер: #${requestId}`,
+    `Клиент: ${customer.firstName || "Без имени"}`,
+    `Username: ${username}`,
+    `Telegram ID: ${customer.telegramUserId}`,
+    "",
+    problemText,
+  ].join("\n");
+}
+
+export function buildHelpText() {
+  return [
+    "🚗 ServiceFlow AI",
+    "",
+    "Помогу посмотреть услуги и оставить заявку в автосервис.",
+    "",
+    "/services — список услуг и демонстрационных цен",
+    "/request описание — создать заявку",
+    "/help — показать справку",
+    "",
+    "Пример:",
+    "/request Hyundai Equus тянет вправо и появился стук",
+  ].join("\n");
+}

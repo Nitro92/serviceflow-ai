@@ -1,0 +1,138 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { handleTelegramUpdate } from "../src/app.js";
+
+function createDependencies() {
+  const messages = [];
+  const repository = {
+    async listActiveServices() {
+      return [
+        {
+          name: "Диагностика",
+          price_from: 2500,
+        },
+      ];
+    },
+    async upsertCustomer() {
+      return { id: 7 };
+    },
+    async createServiceRequest() {
+      return 42;
+    },
+  };
+
+  return {
+    messages,
+    repository,
+    telegramApi: "https://telegram.test/bot",
+    async sendTelegramMessage(api, chatId, text) {
+      messages.push({ api, chatId, text });
+      return { ok: true };
+    },
+  };
+}
+
+function createUpdate(text) {
+  return {
+    update_id: 1,
+    message: {
+      chat: { id: 100 },
+      from: {
+        id: 200,
+        first_name: "Иван",
+        username: "ivan",
+      },
+      text,
+    },
+  };
+}
+
+test("/start returns help", async () => {
+  const dependencies = createDependencies();
+  const result = await handleTelegramUpdate(
+    createUpdate("/start"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "help");
+  assert.match(
+    dependencies.messages[0].text,
+    /ServiceFlow AI/
+  );
+});
+
+test("/services returns repository services", async () => {
+  const dependencies = createDependencies();
+  const result = await handleTelegramUpdate(
+    createUpdate("/services"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "services");
+  assert.match(
+    dependencies.messages[0].text,
+    /Диагностика/
+  );
+});
+
+test("short request is rejected without database write", async () => {
+  const dependencies = createDependencies();
+  let created = false;
+  dependencies.repository.createServiceRequest =
+    async () => {
+      created = true;
+      return 42;
+    };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("/request стук"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_invalid");
+  assert.equal(created, false);
+});
+
+test("valid request is saved and admin is notified", async () => {
+  const dependencies = createDependencies();
+  const result = await handleTelegramUpdate(
+    createUpdate(
+      "/request Hyundai Equus тянет вправо"
+    ),
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.deepEqual(result, {
+    handled: true,
+    action: "request_created",
+    requestId: 42,
+  });
+  assert.equal(dependencies.messages.length, 2);
+  assert.equal(dependencies.messages[0].chatId, 100);
+  assert.equal(dependencies.messages[1].chatId, "999");
+  assert.match(
+    dependencies.messages[1].text,
+    /Hyundai Equus/
+  );
+});
+
+test("non-message update is ignored", async () => {
+  const dependencies = createDependencies();
+  const result = await handleTelegramUpdate(
+    { update_id: 1 },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.deepEqual(result, { handled: false });
+  assert.equal(dependencies.messages.length, 0);
+});
