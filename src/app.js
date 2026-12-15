@@ -1,6 +1,8 @@
 import {
   buildHelpText,
   formatAdminRequest,
+  formatActiveRequest,
+  formatCustomerRequests,
   formatRequestPreview,
   formatRequestConfirmation,
   formatServiceList,
@@ -13,7 +15,9 @@ import {
   clearConversationState,
   createServiceRequest,
   getConversationState,
+  listActiveRequests,
   listActiveServices,
+  listCustomerRequests,
   setConversationState,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -29,7 +33,9 @@ const defaultRepository = {
   clearConversationState,
   createServiceRequest,
   getConversationState,
+  listActiveRequests,
   listActiveServices,
+  listCustomerRequests,
   setConversationState,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -43,21 +49,34 @@ const BUTTONS = Object.freeze({
   cancel: "❌ Отмена",
   sharePhone: "📱 Поделиться телефоном",
   confirm: "✅ Отправить заявку",
+  myRequests: "📋 Мои заявки",
+  adminRequests: "📥 Активные заявки",
 });
 
-const mainMenu = {
-  reply_markup: {
-    keyboard: [
-      [
-        { text: BUTTONS.services },
-        { text: BUTTONS.request },
-      ],
-      [{ text: BUTTONS.help }],
+function mainMenu(chatId, adminChatId) {
+  const keyboard = [
+    [
+      { text: BUTTONS.services },
+      { text: BUTTONS.request },
     ],
-    resize_keyboard: true,
-    input_field_placeholder: "Выберите действие",
-  },
-};
+    [{ text: BUTTONS.myRequests }, { text: BUTTONS.help }],
+  ];
+
+  if (
+    adminChatId &&
+    String(chatId) === String(adminChatId)
+  ) {
+    keyboard.push([{ text: BUTTONS.adminRequests }]);
+  }
+
+  return {
+    reply_markup: {
+      keyboard,
+      resize_keyboard: true,
+      input_field_placeholder: "Выберите действие",
+    },
+  };
+}
 
 const cancelMenu = {
   reply_markup: {
@@ -183,7 +202,10 @@ export async function handleTelegramUpdate(
       telegramApi,
       serviceRequest.customer_telegram_user_id,
       formatStatusNotification(requestId, nextStatus),
-      mainMenu
+      mainMenu(
+        serviceRequest.customer_telegram_user_id,
+        env.ADMIN_CHAT_ID
+      )
     );
 
     return {
@@ -201,6 +223,7 @@ export async function handleTelegramUpdate(
   }
 
   const chatId = message.chat.id;
+  const userMenu = mainMenu(chatId, env.ADMIN_CHAT_ID);
   const command = parseCommand(message.text);
   const text = String(message.text || "").trim();
 
@@ -228,7 +251,7 @@ export async function handleTelegramUpdate(
       telegramApi,
       chatId,
       formatRequestConfirmation(requestId),
-      mainMenu
+      userMenu
     );
 
     if (env.ADMIN_CHAT_ID) {
@@ -265,7 +288,7 @@ export async function handleTelegramUpdate(
       telegramApi,
       chatId,
       buildHelpText(),
-      mainMenu
+      userMenu
     );
     return { handled: true, action: "help" };
   }
@@ -279,9 +302,72 @@ export async function handleTelegramUpdate(
       telegramApi,
       chatId,
       formatServiceList(services),
-      mainMenu
+      userMenu
     );
     return { handled: true, action: "services" };
+  }
+
+  if (
+    command.type === "my_requests" ||
+    text === BUTTONS.myRequests
+  ) {
+    const requests = await repository.listCustomerRequests(
+      env.DB,
+      message.from.id
+    );
+    await send(
+      telegramApi,
+      chatId,
+      formatCustomerRequests(requests),
+      userMenu
+    );
+    return { handled: true, action: "my_requests" };
+  }
+
+  if (
+    command.type === "admin_requests" ||
+    text === BUTTONS.adminRequests
+  ) {
+    if (String(chatId) !== String(env.ADMIN_CHAT_ID || "")) {
+      await send(
+        telegramApi,
+        chatId,
+        "Команда доступна только администратору.",
+        userMenu
+      );
+      return { handled: true, action: "admin_requests_denied" };
+    }
+
+    const requests = await repository.listActiveRequests(env.DB);
+    if (!requests.length) {
+      await send(
+        telegramApi,
+        chatId,
+        "Активных заявок сейчас нет.",
+        userMenu
+      );
+    } else {
+      await send(
+        telegramApi,
+        chatId,
+        `📥 Активные заявки: ${requests.length}`,
+        userMenu
+      );
+      for (const request of requests) {
+        await send(
+          telegramApi,
+          chatId,
+          formatActiveRequest(request),
+          {
+            reply_markup: adminStatusMenu(
+              request.id,
+              request.status
+            ),
+          }
+        );
+      }
+    }
+    return { handled: true, action: "admin_requests" };
   }
 
   if (text === BUTTONS.cancel) {
@@ -293,7 +379,7 @@ export async function handleTelegramUpdate(
       telegramApi,
       chatId,
       "Создание заявки отменено.",
-      mainMenu
+      userMenu
     );
     return { handled: true, action: "request_cancelled" };
   }
@@ -451,6 +537,6 @@ export async function handleTelegramUpdate(
           "Для заявки нажмите «📝 Оставить заявку».",
         ].join("\n");
 
-  await send(telegramApi, chatId, fallback, mainMenu);
+  await send(telegramApi, chatId, fallback, userMenu);
   return { handled: true, action: "fallback" };
 }

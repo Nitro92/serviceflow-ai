@@ -40,6 +40,14 @@ export function parseCommand(value) {
     return { type: "request", problemText: payload };
   }
 
+  if (name === "myrequests") {
+    return { type: "my_requests" };
+  }
+
+  if (name === "requests") {
+    return { type: "admin_requests" };
+  }
+
   return { type: "unknown", name };
 }
 
@@ -166,6 +174,47 @@ export function formatStatusNotification(requestId, status) {
   ].join("\n");
 }
 
+function statusLabel(status) {
+  return {
+    new: "🆕 Новая",
+    accepted: "✅ Принята",
+    in_progress: "🔧 В работе",
+    completed: "🏁 Завершена",
+    cancelled: "❌ Отменена",
+  }[status] || status;
+}
+
+export function formatCustomerRequests(requests) {
+  if (!requests.length) {
+    return "У вас пока нет заявок.";
+  }
+
+  return [
+    "📋 Ваши последние заявки",
+    "",
+    ...requests.map(
+      (request) =>
+        `#${request.id} — ${statusLabel(request.status)}\n${request.problem_text}`
+    ),
+  ].join("\n\n");
+}
+
+export function formatActiveRequest(request) {
+  const username = request.username
+    ? `@${request.username}`
+    : "не указан";
+
+  return [
+    `📥 Заявка #${request.id}`,
+    `Статус: ${statusLabel(request.status)}`,
+    `Клиент: ${request.first_name || "Без имени"}`,
+    `Username: ${username}`,
+    `Телефон: ${request.phone || "не указан"}`,
+    "",
+    request.problem_text,
+  ].join("\n");
+}
+
 export function buildHelpText() {
   return [
     "🚗 ServiceFlow AI",
@@ -175,6 +224,7 @@ export function buildHelpText() {
     "Используйте кнопки внизу чата или команды:",
     "/services — список услуг и демонстрационных цен",
     "/request описание — создать заявку",
+    "/myrequests — показать мои заявки",
     "/help — показать справку",
     "",
     "Пример:",

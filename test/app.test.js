@@ -14,6 +14,12 @@ function createDependencies() {
         },
       ];
     },
+    async listCustomerRequests() {
+      return [];
+    },
+    async listActiveRequests() {
+      return [];
+    },
     async upsertCustomer() {
       return { id: 7 };
     },
@@ -108,6 +114,62 @@ test("/services returns repository services", async () => {
   assert.match(
     dependencies.messages[0].text,
     /Диагностика/
+  );
+});
+
+test("customer can list own requests", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.listCustomerRequests = async () => [
+    {
+      id: 4,
+      status: "completed",
+      problem_text: "Машина не заводится",
+    },
+  ];
+
+  const result = await handleTelegramUpdate(
+    createUpdate("📋 Мои заявки"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "my_requests");
+  assert.match(dependencies.messages[0].text, /#4/);
+  assert.match(dependencies.messages[0].text, /Завершена/);
+});
+
+test("admin can list active requests with controls", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.listActiveRequests = async () => [
+    {
+      id: 5,
+      status: "accepted",
+      problem_text: "Стук в подвеске",
+      first_name: "Иван",
+      username: "ivan",
+      phone: "+79991234567",
+    },
+  ];
+  const update = createUpdate("📥 Активные заявки");
+  update.message.chat.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "admin_requests");
+  assert.equal(dependencies.messages.length, 2);
+  assert.match(dependencies.messages[1].text, /Заявка #5/);
+  assert.equal(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[0][0]
+      .text,
+    "🔧 В работу"
   );
 });
 
@@ -380,4 +442,16 @@ test("non-message update is ignored", async () => {
 
   assert.deepEqual(result, { handled: false });
   assert.equal(dependencies.messages.length, 0);
+});
+
+test("fallback sends only one message", async () => {
+  const dependencies = createDependencies();
+  const result = await handleTelegramUpdate(
+    createUpdate("Обычный текст вне сценария"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "fallback");
+  assert.equal(dependencies.messages.length, 1);
 });

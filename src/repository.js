@@ -25,6 +25,50 @@ export async function listActiveServices(db) {
   return result.results || [];
 }
 
+export async function listCustomerRequests(
+  db,
+  telegramUserId,
+  limit = 10
+) {
+  const result = await db
+    .prepare(
+      `SELECT r.id, r.problem_text, r.status, r.created_at
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE c.telegram_user_id = ?
+       ORDER BY r.id DESC
+       LIMIT ?`
+    )
+    .bind(String(telegramUserId), limit)
+    .all();
+
+  return result.results || [];
+}
+
+export async function listActiveRequests(db, limit = 20) {
+  const result = await db
+    .prepare(
+      `SELECT
+         r.id,
+         r.problem_text,
+         r.status,
+         r.created_at,
+         c.first_name,
+         c.username,
+         c.phone,
+         c.telegram_user_id
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE r.status IN ('new', 'accepted', 'in_progress')
+       ORDER BY r.id DESC
+       LIMIT ?`
+    )
+    .bind(limit)
+    .all();
+
+  return result.results || [];
+}
+
 export async function upsertCustomer(db, telegramUser) {
   const telegramUserId = String(telegramUser.id);
   const firstName = telegramUser.first_name || null;
