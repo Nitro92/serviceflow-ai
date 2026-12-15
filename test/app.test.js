@@ -25,6 +25,7 @@ function createDependencies() {
     },
     async setConversationState() {},
     async clearConversationState() {},
+    async updateCustomerPhone() {},
   };
 
   return {
@@ -160,14 +161,19 @@ test("request button starts a guided request", async () => {
   assert.match(dependencies.messages[0].text, /Опишите проблему/);
 });
 
-test("ordinary text completes a guided request", async () => {
+test("ordinary text advances a guided request to phone", async () => {
   const dependencies = createDependencies();
-  let cleared = false;
+  let savedState;
   dependencies.repository.getConversationState = async () => ({
     step: "awaiting_problem",
   });
-  dependencies.repository.clearConversationState = async () => {
-    cleared = true;
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step,
+    payload
+  ) => {
+    savedState = { telegramUserId, step, payload };
   };
 
   const result = await handleTelegramUpdate(
@@ -180,9 +186,74 @@ test("ordinary text completes a guided request", async () => {
     dependencies
   );
 
+  assert.equal(result.action, "request_problem_saved");
+  assert.deepEqual(savedState, {
+    telegramUserId: 200,
+    step: "awaiting_phone",
+    payload: {
+      problemText: "Появился стук в передней подвеске",
+    },
+  });
+  assert.match(dependencies.messages[0].text, /телефон/i);
+});
+
+test("phone advances guided request to confirmation", async () => {
+  const dependencies = createDependencies();
+  let savedState;
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_phone",
+    payload: { problemText: "Появился стук в передней подвеске" },
+  });
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step,
+    payload
+  ) => {
+    savedState = { telegramUserId, step, payload };
+  };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("+7 999 123-45-67"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_preview");
+  assert.equal(savedState.step, "awaiting_confirmation");
+  assert.equal(savedState.payload.phone, "+79991234567");
+  assert.match(dependencies.messages[0].text, /Проверьте заявку/);
+});
+
+test("confirmation creates request and saves phone", async () => {
+  const dependencies = createDependencies();
+  let savedPhone;
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_confirmation",
+    payload: {
+      problemText: "Появился стук в передней подвеске",
+      phone: "+79991234567",
+    },
+  });
+  dependencies.repository.updateCustomerPhone = async (
+    db,
+    customerId,
+    phone
+  ) => {
+    savedPhone = { customerId, phone };
+  };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("✅ Отправить заявку"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
   assert.equal(result.action, "request_created");
-  assert.equal(cleared, true);
-  assert.equal(dependencies.messages.length, 2);
+  assert.deepEqual(savedPhone, {
+    customerId: 7,
+    phone: "+79991234567",
+  });
 });
 
 test("cancel button clears a guided request", async () => {

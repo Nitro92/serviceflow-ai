@@ -78,6 +78,17 @@ export async function createServiceRequest(
   return Number(result.meta?.last_row_id);
 }
 
+export async function updateCustomerPhone(db, customerId, phone) {
+  await db
+    .prepare(
+      `UPDATE customers
+       SET phone = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .bind(phone, customerId)
+    .run();
+}
+
 export async function getConversationState(
   db,
   telegramUserId

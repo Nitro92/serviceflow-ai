@@ -65,6 +65,28 @@ export function validateProblemText(value) {
   return { ok: true, value: text };
 }
 
+export function validatePhone(value) {
+  const raw = normalizeText(value);
+  const digits = raw.replace(/\D/g, "");
+
+  let normalized = digits;
+  if (digits.length === 10) normalized = `7${digits}`;
+  if (digits.length === 11 && digits.startsWith("8")) {
+    normalized = `7${digits.slice(1)}`;
+  }
+
+  if (normalized.length < 11 || normalized.length > 15) {
+    return {
+      ok: false,
+      message:
+        "Не удалось распознать номер. Нажмите «📱 Поделиться телефоном» " +
+        "или введите номер, например: +7 999 123-45-67.",
+    };
+  }
+
+  return { ok: true, value: `+${normalized}` };
+}
+
 export function formatServiceList(services) {
   if (!Array.isArray(services) || services.length === 0) {
     return "Список услуг пока не заполнен.";
@@ -113,8 +135,20 @@ export function formatAdminRequest(requestId, customer, problemText) {
     `Клиент: ${customer.firstName || "Без имени"}`,
     `Username: ${username}`,
     `Telegram ID: ${customer.telegramUserId}`,
+    `Телефон: ${customer.phone || "не указан"}`,
     "",
     problemText,
+  ].join("\n");
+}
+
+export function formatRequestPreview(problemText, phone) {
+  return [
+    "Проверьте заявку:",
+    "",
+    `Проблема: ${problemText}`,
+    `Телефон: ${phone}`,
+    "",
+    "Если всё верно, нажмите «✅ Отправить заявку».",
   ].join("\n");
 }
 
