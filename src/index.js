@@ -9,7 +9,7 @@ export default {
       return Response.json({
         name: "ServiceFlow AI",
         status: "running",
-        version: "0.1.0",
+        version: "0.2.0",
       });
     }
 
