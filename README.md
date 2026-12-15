@@ -58,7 +58,7 @@ npm install
 npx wrangler d1 create serviceflow-ai
 ```
 
-После создания D1 необходимо вставить полученный `database_id` в `wrangler.jsonc`.
+В production привязка D1 с именем `DB` настраивается в Cloudflare Dashboard. Реальный `database_id` не хранится в публичном репозитории.
 
 ```bash
 npm run db:migrate:local
