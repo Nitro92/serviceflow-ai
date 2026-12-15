@@ -20,14 +20,19 @@ function createDependencies() {
     async createServiceRequest() {
       return 42;
     },
+    async getConversationState() {
+      return null;
+    },
+    async setConversationState() {},
+    async clearConversationState() {},
   };
 
   return {
     messages,
     repository,
     telegramApi: "https://telegram.test/bot",
-    async sendTelegramMessage(api, chatId, text) {
-      messages.push({ api, chatId, text });
+    async sendTelegramMessage(api, chatId, text, options) {
+      messages.push({ api, chatId, text, options });
       return { ok: true };
     },
   };
@@ -60,6 +65,11 @@ test("/start returns help", async () => {
   assert.match(
     dependencies.messages[0].text,
     /ServiceFlow AI/
+  );
+  assert.equal(
+    dependencies.messages[0].options.reply_markup.keyboard[0][0]
+      .text,
+    "🔧 Услуги"
   );
 });
 
@@ -123,6 +133,74 @@ test("valid request is saved and admin is notified", async () => {
     dependencies.messages[1].text,
     /Hyundai Equus/
   );
+});
+
+test("request button starts a guided request", async () => {
+  const dependencies = createDependencies();
+  let savedState;
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step
+  ) => {
+    savedState = { telegramUserId, step };
+  };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("📝 Оставить заявку"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_started");
+  assert.deepEqual(savedState, {
+    telegramUserId: 200,
+    step: "awaiting_problem",
+  });
+  assert.match(dependencies.messages[0].text, /Опишите проблему/);
+});
+
+test("ordinary text completes a guided request", async () => {
+  const dependencies = createDependencies();
+  let cleared = false;
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_problem",
+  });
+  dependencies.repository.clearConversationState = async () => {
+    cleared = true;
+  };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("Появился стук в передней подвеске"),
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_created");
+  assert.equal(cleared, true);
+  assert.equal(dependencies.messages.length, 2);
+});
+
+test("cancel button clears a guided request", async () => {
+  const dependencies = createDependencies();
+  let cleared = false;
+  dependencies.repository.clearConversationState = async () => {
+    cleared = true;
+  };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("❌ Отмена"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_cancelled");
+  assert.equal(cleared, true);
+  assert.match(dependencies.messages[0].text, /отменено/);
 });
 
 test("non-message update is ignored", async () => {

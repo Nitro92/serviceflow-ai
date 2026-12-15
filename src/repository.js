@@ -77,3 +77,80 @@ export async function createServiceRequest(
 
   return Number(result.meta?.last_row_id);
 }
+
+export async function getConversationState(
+  db,
+  telegramUserId
+) {
+  const state = await db
+    .prepare(
+      `SELECT step, payload_json, expires_at
+       FROM conversation_states
+       WHERE telegram_user_id = ?
+         AND expires_at > CURRENT_TIMESTAMP`
+    )
+    .bind(String(telegramUserId))
+    .first();
+
+  if (!state) return null;
+
+  let payload = {};
+  try {
+    payload = JSON.parse(state.payload_json || "{}");
+  } catch {
+    payload = {};
+  }
+
+  return {
+    step: state.step,
+    payload,
+    expiresAt: state.expires_at,
+  };
+}
+
+export async function setConversationState(
+  db,
+  telegramUserId,
+  step,
+  payload = {},
+  ttlMinutes = 30
+) {
+  const expiresModifier = `+${ttlMinutes} minutes`;
+
+  await db
+    .prepare(
+      `INSERT INTO conversation_states (
+         telegram_user_id,
+         step,
+         payload_json,
+         expires_at,
+         updated_at
+       )
+       VALUES (?, ?, ?, datetime('now', ?), CURRENT_TIMESTAMP)
+       ON CONFLICT(telegram_user_id) DO UPDATE SET
+         step = excluded.step,
+         payload_json = excluded.payload_json,
+         expires_at = excluded.expires_at,
+         updated_at = CURRENT_TIMESTAMP`
+    )
+    .bind(
+      String(telegramUserId),
+      step,
+      JSON.stringify(payload),
+      expiresModifier
+    )
+    .run();
+}
+
+export async function clearConversationState(
+  db,
+  telegramUserId
+) {
+  await db
+    .prepare(
+      `DELETE FROM conversation_states
+       WHERE telegram_user_id = ?`
+    )
+    .bind(String(telegramUserId))
+    .run();
+}
