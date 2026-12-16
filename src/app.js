@@ -11,6 +11,7 @@ import {
   validateProblemText,
   validatePhone,
 } from "./domain.js";
+import { analyzeServiceProblem } from "./ai.js";
 import {
   clearConversationState,
   createServiceRequest,
@@ -149,6 +150,8 @@ export async function handleTelegramUpdate(
   const telegramApi =
     dependencies.telegramApi ||
     `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+  const analyze =
+    dependencies.analyzeServiceProblem || analyzeServiceProblem;
 
   if (callback) {
     const callbackChatId = callback.message?.chat?.id;
@@ -255,6 +258,22 @@ export async function handleTelegramUpdate(
     );
 
     if (env.ADMIN_CHAT_ID) {
+      let aiAnalysis = null;
+      if (env.OPENAI_API_KEY) {
+        try {
+          aiAnalysis = await analyze({
+            apiKey: env.OPENAI_API_KEY,
+            model: env.OPENAI_MODEL || undefined,
+            problemText,
+          });
+        } catch (error) {
+          console.warn(
+            "AI analysis unavailable:",
+            error instanceof Error ? error.message : "unknown error"
+          );
+        }
+      }
+
       await send(
         telegramApi,
         env.ADMIN_CHAT_ID,
@@ -266,7 +285,8 @@ export async function handleTelegramUpdate(
             username: message.from.username,
             phone: phone || customer.phone,
           },
-          problemText
+          problemText,
+          aiAnalysis
         ),
         { reply_markup: adminStatusMenu(requestId) }
       );

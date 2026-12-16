@@ -225,6 +225,68 @@ test("valid request is saved and admin is notified", async () => {
   );
 });
 
+test("AI analysis is added to the admin request", async () => {
+  const dependencies = createDependencies();
+  let analyzedProblem;
+  dependencies.analyzeServiceProblem = async ({ problemText }) => {
+    analyzedProblem = problemText;
+    return {
+      category: "suspension",
+      urgency: "normal",
+      summary: "Стук в передней подвеске.",
+      safetyNote: "",
+    };
+  };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("/request Появился стук в передней подвеске"),
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+      OPENAI_API_KEY: "secret-key",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_created");
+  assert.equal(
+    analyzedProblem,
+    "Появился стук в передней подвеске"
+  );
+  assert.match(dependencies.messages[1].text, /AI-анализ/);
+  assert.match(dependencies.messages[1].text, /подвеска и рулевое/);
+  assert.match(dependencies.messages[1].text, /Стук в передней подвеске/);
+});
+
+test("request still works when AI analysis fails", async () => {
+  const dependencies = createDependencies();
+  dependencies.analyzeServiceProblem = async () => {
+    throw new Error("temporary failure");
+  };
+
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const result = await handleTelegramUpdate(
+      createUpdate("/request Появился стук в передней подвеске"),
+      {
+        DB: {},
+        TELEGRAM_BOT_TOKEN: "test",
+        ADMIN_CHAT_ID: "999",
+        OPENAI_API_KEY: "secret-key",
+      },
+      dependencies
+    );
+
+    assert.equal(result.action, "request_created");
+    assert.equal(dependencies.messages.length, 2);
+    assert.doesNotMatch(dependencies.messages[1].text, /AI-анализ/);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 test("admin can accept a new request", async () => {
   const dependencies = createDependencies();
   dependencies.repository.updateServiceRequestStatus = async () => ({

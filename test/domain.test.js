@@ -105,6 +105,29 @@ test("request messages include identifiers", () => {
   assert.doesNotMatch(adminText, /Username/);
 });
 
+test("admin request clearly labels AI analysis as non-diagnostic", () => {
+  const text = formatAdminRequest(
+    42,
+    {
+      telegramUserId: 123,
+      firstName: "Иван",
+      username: "ivan",
+    },
+    "При торможении машину уводит вправо",
+    {
+      category: "brakes",
+      urgency: "high",
+      summary: "Автомобиль уводит вправо при торможении.",
+      safetyNote: "Нужна проверка до дальнейшей эксплуатации.",
+    }
+  );
+
+  assert.match(text, /не является диагнозом/);
+  assert.match(text, /тормозная система/);
+  assert.match(text, /Срочность: высокая/);
+  assert.match(text, /Нужна проверка/);
+});
+
 test("new request status is displayed in Russian", () => {
   const text = formatCustomerRequests([
     { id: 1, status: "new", problem_text: "Стук в подвеске" },

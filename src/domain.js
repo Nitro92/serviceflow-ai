@@ -132,10 +132,51 @@ export function formatRequestConfirmation(requestId) {
   ].join("\n");
 }
 
-export function formatAdminRequest(requestId, customer, problemText) {
+export function formatAdminRequest(
+  requestId,
+  customer,
+  problemText,
+  aiAnalysis = null
+) {
   const username = customer.username
     ? `@${customer.username}`
     : "не указан";
+
+  const categoryLabels = {
+    diagnostics: "диагностика",
+    engine: "двигатель",
+    transmission: "трансмиссия",
+    suspension: "подвеска и рулевое",
+    brakes: "тормозная система",
+    electrics: "электрика",
+    climate: "климатическая система",
+    maintenance: "техническое обслуживание",
+    tires: "колёса и шины",
+    body: "кузов",
+    other: "другое",
+  };
+  const urgencyLabels = {
+    low: "низкая",
+    normal: "обычная",
+    high: "высокая",
+  };
+
+  const aiBlock = aiAnalysis
+    ? [
+        "",
+        "🤖 AI-анализ (не является диагнозом)",
+        `Категория: ${
+          categoryLabels[aiAnalysis.category] || aiAnalysis.category
+        }`,
+        `Срочность: ${
+          urgencyLabels[aiAnalysis.urgency] || aiAnalysis.urgency
+        }`,
+        `Резюме: ${aiAnalysis.summary}`,
+        ...(aiAnalysis.safetyNote
+          ? [`⚠️ ${aiAnalysis.safetyNote}`]
+          : []),
+      ]
+    : [];
 
   return [
     "🚗 Новая заявка",
@@ -146,6 +187,7 @@ export function formatAdminRequest(requestId, customer, problemText) {
     `Телефон: ${customer.phone || "не указан"}`,
     "",
     problemText,
+    ...aiBlock,
   ].join("\n");
 }
 
