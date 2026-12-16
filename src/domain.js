@@ -141,8 +141,8 @@ export function formatAdminRequest(requestId, customer, problemText) {
     "🚗 Новая заявка",
     `Номер: #${requestId}`,
     `Клиент: ${customer.firstName || "Без имени"}`,
-    `Username: ${username}`,
-    `Telegram ID: ${customer.telegramUserId}`,
+    `Логин в Telegram: ${username}`,
+    `ID в Telegram: ${customer.telegramUserId}`,
     `Телефон: ${customer.phone || "не указан"}`,
     "",
     problemText,
@@ -176,7 +176,7 @@ export function formatStatusNotification(requestId, status) {
 
 function statusLabel(status) {
   return {
-    new: "🆕 Новая",
+    new: "🟦 Новая",
     accepted: "✅ Принята",
     in_progress: "🔧 В работе",
     completed: "🏁 Завершена",
@@ -208,7 +208,7 @@ export function formatActiveRequest(request) {
     `📥 Заявка #${request.id}`,
     `Статус: ${statusLabel(request.status)}`,
     `Клиент: ${request.first_name || "Без имени"}`,
-    `Username: ${username}`,
+    `Логин в Telegram: ${username}`,
     `Телефон: ${request.phone || "не указан"}`,
     "",
     request.problem_text,

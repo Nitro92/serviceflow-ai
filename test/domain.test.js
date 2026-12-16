@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildHelpText,
   formatAdminRequest,
+  formatCustomerRequests,
   formatRequestConfirmation,
   formatServiceList,
   normalizeText,
@@ -88,8 +89,7 @@ test("request messages include identifiers", () => {
     /#42/
   );
 
-  assert.match(
-    formatAdminRequest(
+  const adminText = formatAdminRequest(
       42,
       {
         telegramUserId: 123,
@@ -97,9 +97,21 @@ test("request messages include identifiers", () => {
         username: "ivan",
       },
       "Стук в подвеске"
-    ),
-    /@ivan/
-  );
+    );
+
+  assert.match(adminText, /@ivan/);
+  assert.match(adminText, /Логин в Telegram/);
+  assert.match(adminText, /ID в Telegram/);
+  assert.doesNotMatch(adminText, /Username/);
+});
+
+test("new request status is displayed in Russian", () => {
+  const text = formatCustomerRequests([
+    { id: 1, status: "new", problem_text: "Стук в подвеске" },
+  ]);
+
+  assert.match(text, /Новая/);
+  assert.doesNotMatch(text, /NEW/);
 });
 
 test("help explains the first working scenario", () => {
