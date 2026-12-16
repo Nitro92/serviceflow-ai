@@ -68,3 +68,30 @@ export async function editTelegramReplyMarkup(
 
   return response;
 }
+
+export async function setTelegramWebhook(
+  telegramApi,
+  webhookUrl,
+  secretToken
+) {
+  const response = await fetch(`${telegramApi}/setWebhook`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url: webhookUrl,
+      secret_token: secretToken,
+      allowed_updates: ["message", "callback_query"],
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Telegram setWebhook failed: ${response.status}`);
+  }
+
+  const result = await response.json();
+  if (!result.ok) {
+    throw new Error("Telegram rejected webhook configuration");
+  }
+
+  return result;
+}

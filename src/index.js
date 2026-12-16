@@ -1,5 +1,6 @@
 import { handleTelegramUpdate } from "./app.js";
 import { markUpdateProcessed } from "./repository.js";
+import { setTelegramWebhook } from "./telegram.js";
 
 export default {
   async fetch(request, env) {
@@ -9,8 +10,43 @@ export default {
       return Response.json({
         name: "ServiceFlow AI",
         status: "running",
-        version: "0.2.0",
+        version: "0.1.0",
       });
+    }
+
+    if (
+      request.method === "POST" &&
+      url.pathname === "/admin/set-webhook"
+    ) {
+      if (
+        !env.WEBHOOK_SECRET ||
+        request.headers.get("Authorization") !==
+          `Bearer ${env.WEBHOOK_SECRET}`
+      ) {
+        return new Response("Forbidden", { status: 403 });
+      }
+
+      if (!env.TELEGRAM_BOT_TOKEN) {
+        return new Response("Missing TELEGRAM_BOT_TOKEN", {
+          status: 500,
+        });
+      }
+
+      try {
+        const telegramApi =
+          `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
+        const webhookUrl = `${url.origin}/telegram`;
+        await setTelegramWebhook(
+          telegramApi,
+          webhookUrl,
+          env.WEBHOOK_SECRET
+        );
+
+        return Response.json({ ok: true, webhook: webhookUrl });
+      } catch (error) {
+        console.error("Webhook setup failed:", error);
+        return new Response("Webhook setup failed", { status: 502 });
+      }
     }
 
     if (
