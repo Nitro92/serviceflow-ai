@@ -59,9 +59,9 @@ function validateAnalysis(value) {
 export async function analyzeServiceProblem({
   apiKey,
   problemText,
-  model = "gpt-6.1-terra",
+  model = "gpt-5.6-luna",
   fetchImpl = fetch,
-  timeoutMs = 6000,
+  timeoutMs = 10000,
 }) {
   if (!apiKey) return null;
 
@@ -79,6 +79,7 @@ export async function analyzeServiceProblem({
       body: JSON.stringify({
         model,
         store: false,
+        reasoning: { effort: "none" },
         input: [
           {
             role: "developer",
@@ -134,7 +135,7 @@ export async function analyzeServiceProblem({
             },
           },
         },
-        max_output_tokens: 300,
+        max_output_tokens: 500,
       }),
       signal: controller.signal,
     });
