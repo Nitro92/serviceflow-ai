@@ -6,9 +6,11 @@ import {
   formatAdminRequest,
   formatCustomerRequests,
   formatRequestConfirmation,
+  formatScheduleNotification,
   formatServiceList,
   normalizeText,
   parseCommand,
+  parseVisitDateTime,
   validateProblemText,
 } from "../src/domain.js";
 
@@ -135,6 +137,36 @@ test("new request status is displayed in Russian", () => {
 
   assert.match(text, /Новая/);
   assert.doesNotMatch(text, /NEW/);
+});
+
+test("visit date is parsed as Moscow time", () => {
+  assert.deepEqual(
+    parseVisitDateTime(
+      "18.12.2026 10:30",
+      new Date("2026-12-17T08:00:00.000Z")
+    ),
+    {
+      ok: true,
+      value: "2026-12-18T07:30:00.000Z",
+    }
+  );
+});
+
+test("past and impossible visit dates are rejected", () => {
+  const now = new Date("2026-12-17T08:00:00.000Z");
+  assert.equal(parseVisitDateTime("16.12.2026 10:30", now).ok, false);
+  assert.equal(parseVisitDateTime("31.02.2027 10:30", now).ok, false);
+});
+
+test("schedule notification includes Moscow date and request", () => {
+  const text = formatScheduleNotification(
+    42,
+    "2026-12-18T07:30:00.000Z"
+  );
+
+  assert.match(text, /#42/);
+  assert.match(text, /18\.12\.2026 10:30/);
+  assert.match(text, /МСК/);
 });
 
 test("help explains the first working scenario", () => {
