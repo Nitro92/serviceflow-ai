@@ -32,6 +32,9 @@ function createDependencies() {
     async setConversationState() {},
     async clearConversationState() {},
     async updateCustomerPhone() {},
+    async scheduleServiceRequest() {
+      return null;
+    },
     async updateServiceRequestStatus() {
       return null;
     },
@@ -168,6 +171,11 @@ test("admin can list active requests with controls", async () => {
   assert.match(dependencies.messages[1].text, /Заявка #5/);
   assert.equal(
     dependencies.messages[1].options.reply_markup.inline_keyboard[0][0]
+      .text,
+    "📅 Назначить визит"
+  );
+  assert.equal(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[1][0]
       .text,
     "🔧 В работу"
   );
@@ -326,8 +334,144 @@ test("admin can accept a new request", async () => {
   assert.match(dependencies.messages[2].text, /принята автосервисом/);
   assert.equal(
     dependencies.messages[1].replyMarkup.inline_keyboard[0][0].text,
+    "📅 Назначить визит"
+  );
+  assert.equal(
+    dependencies.messages[1].replyMarkup.inline_keyboard[1][0].text,
     "🔧 В работу"
   );
+});
+
+test("admin can start scheduling an accepted request", async () => {
+  const dependencies = createDependencies();
+  let savedState;
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step,
+    payload,
+    ttlMinutes
+  ) => {
+    savedState = {
+      telegramUserId,
+      step,
+      payload,
+      ttlMinutes,
+    };
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      update_id: 4,
+      callback_query: {
+        id: "callback-schedule",
+        data: "request:42:schedule",
+        from: { id: 999 },
+        message: {
+          message_id: 57,
+          chat: { id: 999 },
+        },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.deepEqual(result, {
+    handled: true,
+    action: "request_schedule_started",
+    requestId: 42,
+  });
+  assert.deepEqual(savedState, {
+    telegramUserId: 999,
+    step: "awaiting_schedule_datetime",
+    payload: { requestId: 42 },
+    ttlMinutes: 15,
+  });
+  assert.match(dependencies.messages[1].text, /18\.12\.2026 10:30/);
+});
+
+test("admin schedules a visit and customer is notified", async () => {
+  const dependencies = createDependencies();
+  let savedSchedule;
+  let cleared = false;
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_schedule_datetime",
+    payload: { requestId: 42 },
+  });
+  dependencies.repository.scheduleServiceRequest = async (
+    db,
+    requestId,
+    scheduledAt
+  ) => {
+    savedSchedule = { requestId, scheduledAt };
+    return {
+      id: requestId,
+      scheduled_at: scheduledAt,
+      customer_telegram_user_id: "200",
+    };
+  };
+  dependencies.repository.clearConversationState = async () => {
+    cleared = true;
+  };
+  dependencies.now = () => new Date("2026-12-17T08:00:00.000Z");
+  const update = createUpdate("18.12.2026 10:30");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.deepEqual(savedSchedule, {
+    requestId: 42,
+    scheduledAt: "2026-12-18T07:30:00.000Z",
+  });
+  assert.equal(cleared, true);
+  assert.equal(result.action, "request_scheduled");
+  assert.equal(dependencies.messages.length, 2);
+  assert.equal(dependencies.messages[1].chatId, "200");
+  assert.match(dependencies.messages[1].text, /18\.12\.2026 10:30/);
+});
+
+test("invalid visit date keeps scheduling active", async () => {
+  const dependencies = createDependencies();
+  let scheduled = false;
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_schedule_datetime",
+    payload: { requestId: 42 },
+  });
+  dependencies.repository.scheduleServiceRequest = async () => {
+    scheduled = true;
+  };
+  dependencies.now = () => new Date("2026-12-17T08:00:00.000Z");
+  const update = createUpdate("31.02.2027 10:30");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "schedule_datetime_invalid");
+  assert.equal(scheduled, false);
+  assert.match(dependencies.messages[0].text, /не существует/);
 });
 
 test("non-admin callback is denied", async () => {

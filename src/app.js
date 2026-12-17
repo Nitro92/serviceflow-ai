@@ -5,9 +5,11 @@ import {
   formatCustomerRequests,
   formatRequestPreview,
   formatRequestConfirmation,
+  formatScheduleNotification,
   formatServiceList,
   formatStatusNotification,
   parseCommand,
+  parseVisitDateTime,
   validateProblemText,
   validatePhone,
 } from "./domain.js";
@@ -19,6 +21,7 @@ import {
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
+  scheduleServiceRequest,
   setConversationState,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -37,6 +40,7 @@ const defaultRepository = {
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
+  scheduleServiceRequest,
   setConversationState,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -112,6 +116,15 @@ const confirmationMenu = {
   },
 };
 
+const scheduleMenu = {
+  reply_markup: {
+    keyboard: [[{ text: BUTTONS.cancel }]],
+    resize_keyboard: true,
+    one_time_keyboard: true,
+    input_field_placeholder: "18.12.2026 10:30",
+  },
+};
+
 function adminStatusMenu(requestId, status = "new") {
   const actions = {
     new: [
@@ -121,6 +134,7 @@ function adminStatusMenu(requestId, status = "new") {
       ],
     ],
     accepted: [
+      [{ text: "📅 Назначить визит", callback_data: `request:${requestId}:schedule` }],
       [{ text: "🔧 В работу", callback_data: `request:${requestId}:in_progress` }],
       [{ text: "❌ Отклонить", callback_data: `request:${requestId}:cancelled` }],
     ],
@@ -152,15 +166,20 @@ export async function handleTelegramUpdate(
     `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
   const analyze =
     dependencies.analyzeServiceProblem || analyzeServiceProblem;
+  const now = dependencies.now || (() => new Date());
 
   if (callback) {
     const callbackChatId = callback.message?.chat?.id;
-    const match = String(callback.data || "").match(
+    const callbackData = String(callback.data || "");
+    const statusMatch = callbackData.match(
       /^request:(\d+):(accepted|in_progress|completed|cancelled)$/
+    );
+    const scheduleMatch = callbackData.match(
+      /^request:(\d+):schedule$/
     );
 
     if (
-      !match ||
+      (!statusMatch && !scheduleMatch) ||
       !env.ADMIN_CHAT_ID ||
       String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
     ) {
@@ -172,8 +191,40 @@ export async function handleTelegramUpdate(
       return { handled: true, action: "admin_action_denied" };
     }
 
-    const requestId = Number(match[1]);
-    const nextStatus = match[2];
+    if (scheduleMatch) {
+      const requestId = Number(scheduleMatch[1]);
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id || callbackChatId,
+        "awaiting_schedule_datetime",
+        { requestId },
+        15
+      );
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        "Введите дату и время визита"
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `📅 Назначение визита по заявке #${requestId}`,
+          "Введите дату и время по Москве.",
+          "Например: 18.12.2026 10:30",
+        ].join("\n"),
+        scheduleMenu
+      );
+
+      return {
+        handled: true,
+        action: "request_schedule_started",
+        requestId,
+      };
+    }
+
+    const requestId = Number(statusMatch[1]);
+    const nextStatus = statusMatch[2];
     const serviceRequest =
       await repository.updateServiceRequestStatus(
         env.DB,
@@ -391,6 +442,10 @@ export async function handleTelegramUpdate(
   }
 
   if (text === BUTTONS.cancel) {
+    const currentState = await repository.getConversationState(
+      env.DB,
+      message.from.id
+    );
     await repository.clearConversationState(
       env.DB,
       message.from.id
@@ -398,10 +453,88 @@ export async function handleTelegramUpdate(
     await send(
       telegramApi,
       chatId,
-      "Создание заявки отменено.",
+      currentState?.step === "awaiting_schedule_datetime"
+        ? "Назначение визита отменено."
+        : "Создание заявки отменено.",
       userMenu
     );
     return { handled: true, action: "request_cancelled" };
+  }
+
+  if (
+    command.type === "message" &&
+    String(chatId) === String(env.ADMIN_CHAT_ID || "")
+  ) {
+    const scheduleState = await repository.getConversationState(
+      env.DB,
+      message.from.id
+    );
+
+    if (scheduleState?.step === "awaiting_schedule_datetime") {
+      const validation = parseVisitDateTime(command.text, now());
+
+      if (!validation.ok) {
+        await send(
+          telegramApi,
+          chatId,
+          validation.message,
+          scheduleMenu
+        );
+        return { handled: true, action: "schedule_datetime_invalid" };
+      }
+
+      const requestId = Number(scheduleState.payload?.requestId);
+      const serviceRequest = await repository.scheduleServiceRequest(
+        env.DB,
+        requestId,
+        validation.value
+      );
+
+      if (!serviceRequest) {
+        await repository.clearConversationState(
+          env.DB,
+          message.from.id
+        );
+        await send(
+          telegramApi,
+          chatId,
+          "Не удалось назначить визит: заявка уже изменила статус.",
+          userMenu
+        );
+        return { handled: true, action: "request_schedule_rejected" };
+      }
+
+      await repository.clearConversationState(
+        env.DB,
+        message.from.id
+      );
+      const notification = formatScheduleNotification(
+        requestId,
+        serviceRequest.scheduled_at
+      );
+      await send(
+        telegramApi,
+        chatId,
+        `✅ Время сохранено.\n${notification}`,
+        userMenu
+      );
+      await send(
+        telegramApi,
+        serviceRequest.customer_telegram_user_id,
+        notification,
+        mainMenu(
+          serviceRequest.customer_telegram_user_id,
+          env.ADMIN_CHAT_ID
+        )
+      );
+
+      return {
+        handled: true,
+        action: "request_scheduled",
+        requestId,
+        scheduledAt: serviceRequest.scheduled_at,
+      };
+    }
   }
 
   if (

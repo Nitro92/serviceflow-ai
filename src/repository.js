@@ -32,7 +32,7 @@ export async function listCustomerRequests(
 ) {
   const result = await db
     .prepare(
-      `SELECT r.id, r.problem_text, r.status, r.created_at
+      `SELECT r.id, r.problem_text, r.status, r.scheduled_at, r.created_at
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
        WHERE c.telegram_user_id = ?
@@ -52,6 +52,7 @@ export async function listActiveRequests(db, limit = 20) {
          r.id,
          r.problem_text,
          r.status,
+         r.scheduled_at,
          r.created_at,
          c.first_name,
          c.username,
@@ -166,6 +167,37 @@ export async function updateServiceRequestStatus(
          r.id,
          r.status,
          r.problem_text,
+         c.telegram_user_id AS customer_telegram_user_id
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
+}
+
+export async function scheduleServiceRequest(
+  db,
+  requestId,
+  scheduledAt
+) {
+  const result = await db
+    .prepare(
+      `UPDATE service_requests
+       SET scheduled_at = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'accepted'`
+    )
+    .bind(scheduledAt, requestId)
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+
+  return db
+    .prepare(
+      `SELECT
+         r.id,
+         r.status,
+         r.scheduled_at,
          c.telegram_user_id AS customer_telegram_user_id
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
