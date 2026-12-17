@@ -95,6 +95,101 @@ export function validatePhone(value) {
   return { ok: true, value: `+${normalized}` };
 }
 
+const MOSCOW_UTC_OFFSET_MINUTES = 180;
+const MAX_SCHEDULE_DAYS = 366;
+
+function moscowDateParts(date) {
+  const shifted = new Date(
+    date.getTime() + MOSCOW_UTC_OFFSET_MINUTES * 60_000
+  );
+
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+  };
+}
+
+export function parseVisitDateTime(value, now = new Date()) {
+  const text = normalizeText(value);
+  const match = text.match(
+    /^(\d{1,2})\.(\d{1,2})(?:\.(\d{2}|\d{4}))?\s+([01]?\d|2[0-3]):([0-5]\d)$/
+  );
+
+  if (!match) {
+    return {
+      ok: false,
+      message:
+        "Введите дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ.\n" +
+        "Например: 18.12.2026 10:30",
+    };
+  }
+
+  const currentParts = moscowDateParts(now);
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  let year = match[3] ? Number(match[3]) : currentParts.year;
+  if (year < 100) year += 2000;
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+
+  const timestamp = Date.UTC(
+    year,
+    month - 1,
+    day,
+    hour,
+    minute
+  ) - MOSCOW_UTC_OFFSET_MINUTES * 60_000;
+  const shifted = new Date(
+    timestamp + MOSCOW_UTC_OFFSET_MINUTES * 60_000
+  );
+  const validCalendarDate =
+    shifted.getUTCFullYear() === year &&
+    shifted.getUTCMonth() + 1 === month &&
+    shifted.getUTCDate() === day &&
+    shifted.getUTCHours() === hour &&
+    shifted.getUTCMinutes() === minute;
+
+  if (!validCalendarDate) {
+    return {
+      ok: false,
+      message: "Такой даты не существует. Проверьте день и месяц.",
+    };
+  }
+
+  if (timestamp <= now.getTime() + 5 * 60_000) {
+    return {
+      ok: false,
+      message: "Время визита должно быть в будущем.",
+    };
+  }
+
+  if (timestamp > now.getTime() + MAX_SCHEDULE_DAYS * 86_400_000) {
+    return {
+      ok: false,
+      message: "Запись можно назначить не более чем на год вперёд.",
+    };
+  }
+
+  return { ok: true, value: new Date(timestamp).toISOString() };
+}
+
+export function formatVisitDateTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "не указано";
+
+  return new Intl.DateTimeFormat("ru-RU", {
+    timeZone: "Europe/Moscow",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+    .format(date)
+    .replace(",", "");
+}
+
 export function formatServiceList(services) {
   if (!Array.isArray(services) || services.length === 0) {
     return "Список услуг пока не заполнен.";
@@ -216,6 +311,15 @@ export function formatStatusNotification(requestId, status) {
   ].join("\n");
 }
 
+export function formatScheduleNotification(requestId, scheduledAt) {
+  return [
+    "📅 Визит в автосервис назначен",
+    `Заявка: #${requestId}`,
+    `Дата и время: ${formatVisitDateTime(scheduledAt)} (МСК)`,
+    "Если время не подходит, свяжитесь с администратором.",
+  ].join("\n");
+}
+
 function statusLabel(status) {
   return {
     new: "🟦 Новая",
@@ -235,8 +339,13 @@ export function formatCustomerRequests(requests) {
     "📋 Ваши последние заявки",
     "",
     ...requests.map(
-      (request) =>
-        `#${request.id} — ${statusLabel(request.status)}\n${request.problem_text}`
+      (request) => [
+        `#${request.id} — ${statusLabel(request.status)}`,
+        request.problem_text,
+        ...(request.scheduled_at
+          ? [`📅 ${formatVisitDateTime(request.scheduled_at)} (МСК)`]
+          : []),
+      ].join("\n")
     ),
   ].join("\n\n");
 }
@@ -252,6 +361,9 @@ export function formatActiveRequest(request) {
     `Клиент: ${request.first_name || "Без имени"}`,
     `Логин в Telegram: ${username}`,
     `Телефон: ${request.phone || "не указан"}`,
+    ...(request.scheduled_at
+      ? [`Визит: ${formatVisitDateTime(request.scheduled_at)} (МСК)`]
+      : []),
     "",
     request.problem_text,
   ].join("\n");
