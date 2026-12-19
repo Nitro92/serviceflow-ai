@@ -5,6 +5,7 @@ import {
   buildVisitSlots,
   buildHelpText,
   formatAdminRequest,
+  formatAppointmentReminder,
   formatBusinessSchedule,
   formatCustomerRequests,
   formatRequestConfirmation,
@@ -170,6 +171,23 @@ test("schedule notification includes Moscow date and request", () => {
   assert.match(text, /#42/);
   assert.match(text, /18\.12\.2026 10:30/);
   assert.match(text, /МСК/);
+});
+
+test("appointment reminders distinguish one day and two hours", () => {
+  const dayReminder = formatAppointmentReminder(
+    42,
+    "2026-12-21T07:00:00.000Z",
+    "24h"
+  );
+  const soonReminder = formatAppointmentReminder(
+    42,
+    "2026-12-21T07:00:00.000Z",
+    "2h"
+  );
+
+  assert.match(dayReminder, /Напоминание о визите/);
+  assert.match(soonReminder, /Скоро визит/);
+  assert.match(soonReminder, /21\.12\.2026 10:00/);
 });
 
 test("visit slots use Moscow business hours and skip near time", () => {

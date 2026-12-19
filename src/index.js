@@ -1,5 +1,6 @@
 import { handleTelegramUpdate } from "./app.js";
 import { markUpdateProcessed } from "./repository.js";
+import { processAppointmentReminders } from "./reminders.js";
 import { setTelegramWebhook } from "./telegram.js";
 
 export default {
@@ -10,7 +11,7 @@ export default {
       return Response.json({
         name: "ServiceFlow AI",
         status: "running",
-        version: "0.6.1",
+        version: "0.7.0",
       });
     }
 
@@ -97,5 +98,13 @@ export default {
     }
 
     return new Response("ok");
+  },
+
+  async scheduled(controller, env, context) {
+    context.waitUntil(
+      processAppointmentReminders(env).catch((error) => {
+        console.error("Appointment reminders job failed:", error);
+      })
+    );
   },
 };
