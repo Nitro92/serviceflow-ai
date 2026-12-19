@@ -29,6 +29,7 @@ function createDependencies() {
         slotTimes: ["10:00", "12:00", "14:00", "16:00"],
         horizonDays: 14,
         slotLimit: 12,
+        changeNoticeHours: 2,
       };
     },
     async updateBusinessSchedule(db, schedule) {
@@ -446,6 +447,33 @@ test("admin can open business schedule", async () => {
     dependencies.messages[0].options.reply_markup.inline_keyboard;
   assert.equal(keyboard[1][2].text, "▫️ Вс");
   assert.equal(keyboard[2][0].text, "🕐 Изменить время приёма");
+  assert.equal(keyboard[3][0].text, "⏳ Изменение записи: 2 ч");
+});
+
+test("admin can update appointment change notice", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_business_change_notice",
+    payload: {},
+  });
+  let savedSchedule;
+  dependencies.repository.updateBusinessSchedule = async (db, schedule) => {
+    savedSchedule = schedule;
+    return schedule;
+  };
+  const update = createUpdate("4");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "business_change_notice_updated");
+  assert.equal(savedSchedule.changeNoticeHours, 4);
+  assert.match(dependencies.messages[1].text, /не позднее чем за 4 ч/);
 });
 
 test("admin can toggle a working day", async () => {
@@ -768,7 +796,7 @@ test("customer sees only free slots when rescheduling", async () => {
   dependencies.now = () => new Date("2026-12-18T06:00:00.000Z");
   dependencies.repository.getCustomerScheduledRequest = async () => ({
     id: 42,
-    scheduled_at: "2026-12-18T07:00:00.000Z",
+    scheduled_at: "2026-12-18T10:00:00.000Z",
   });
   dependencies.repository.listBookedAppointmentTimes = async () => [
     "2026-12-18T09:00:00.000Z",
@@ -803,6 +831,31 @@ test("customer sees only free slots when rescheduling", async () => {
     ),
     false
   );
+});
+
+test("customer cannot reschedule inside the notice period", async () => {
+  const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-18T06:00:00.000Z");
+  dependencies.repository.getCustomerScheduledRequest = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-18T07:30:00.000Z",
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-reschedule-too-late",
+        data: "appointment:42:reschedule",
+        from: { id: 200 },
+        message: { message_id: 72, chat: { id: 200 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_reschedule_too_late");
+  assert.match(dependencies.messages[1].text, /свяжитесь с администратором/);
 });
 
 test("customer can move a visit to a free slot", async () => {
@@ -911,6 +964,31 @@ test("customer can start appointment cancellation", async () => {
   assert.match(dependencies.messages[1].text, /причину отмены/);
 });
 
+test("customer cannot cancel inside the notice period", async () => {
+  const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-19T10:00:00.000Z");
+  dependencies.repository.getCustomerScheduledRequest = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-19T11:00:00.000Z",
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-cancel-too-late",
+        data: "appointment:42:cancel",
+        from: { id: 200 },
+        message: { message_id: 75, chat: { id: 200 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_cancel_too_late");
+  assert.match(dependencies.messages[1].text, /свяжитесь с администратором/);
+});
+
 test("customer cancellation reason requires final confirmation", async () => {
   const dependencies = createDependencies();
   dependencies.repository.getConversationState = async () => ({
@@ -947,6 +1025,11 @@ test("customer cancellation reason requires final confirmation", async () => {
 
 test("customer confirms cancellation and admin is notified", async () => {
   const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-19T10:00:00.000Z");
+  dependencies.repository.getCustomerScheduledRequest = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-21T07:00:00.000Z",
+  });
   dependencies.repository.getConversationState = async () => ({
     step: "awaiting_appointment_cancel_confirmation",
     payload: { requestId: 42, reason: "Планы изменились" },

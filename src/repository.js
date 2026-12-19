@@ -279,7 +279,8 @@ export async function rescheduleCustomerAppointment(
   db,
   requestId,
   telegramUserId,
-  scheduledAt
+  scheduledAt,
+  currentAppointmentMustBeAfter = "1970-01-01T00:00:00.000Z"
 ) {
   const current = await getCustomerScheduledRequest(
     db,
@@ -298,6 +299,7 @@ export async function rescheduleCustomerAppointment(
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?
          AND status = 'accepted'
+         AND scheduled_at > ?
          AND EXISTS (
            SELECT 1
            FROM customers c
@@ -315,6 +317,7 @@ export async function rescheduleCustomerAppointment(
     .bind(
       scheduledAt,
       requestId,
+      currentAppointmentMustBeAfter,
       String(telegramUserId),
       scheduledAt,
       requestId
@@ -334,7 +337,8 @@ export async function cancelCustomerAppointment(
   db,
   requestId,
   telegramUserId,
-  reason
+  reason,
+  appointmentMustBeAfter = "1970-01-01T00:00:00.000Z"
 ) {
   const result = await db
     .prepare(
@@ -346,6 +350,7 @@ export async function cancelCustomerAppointment(
        WHERE id = ?
          AND status = 'accepted'
          AND scheduled_at IS NOT NULL
+         AND scheduled_at > ?
          AND EXISTS (
            SELECT 1
            FROM customers c
@@ -353,7 +358,7 @@ export async function cancelCustomerAppointment(
              AND c.telegram_user_id = ?
          )`
     )
-    .bind(reason, requestId, String(telegramUserId))
+    .bind(reason, requestId, appointmentMustBeAfter, String(telegramUserId))
     .run();
 
   if (Number(result.meta?.changes || 0) === 0) return null;
@@ -487,6 +492,7 @@ const DEFAULT_SCHEDULE = Object.freeze({
   slotTimes: ["10:00", "12:00", "14:00", "16:00"],
   horizonDays: 14,
   slotLimit: 12,
+  changeNoticeHours: 2,
 });
 
 function parseJsonArray(value, fallback) {
@@ -501,7 +507,8 @@ function parseJsonArray(value, fallback) {
 export async function getBusinessSchedule(db) {
   const row = await db
     .prepare(
-      `SELECT work_days_json, slot_times_json, horizon_days, slot_limit
+      `SELECT work_days_json, slot_times_json, horizon_days, slot_limit,
+              change_notice_hours
        FROM business_schedule
        WHERE id = 1`
     )
@@ -520,22 +527,30 @@ export async function getBusinessSchedule(db) {
     ).map(String),
     horizonDays: Number(row.horizon_days) || DEFAULT_SCHEDULE.horizonDays,
     slotLimit: Number(row.slot_limit) || DEFAULT_SCHEDULE.slotLimit,
+    changeNoticeHours: Number.isInteger(Number(row.change_notice_hours))
+      ? Number(row.change_notice_hours)
+      : DEFAULT_SCHEDULE.changeNoticeHours,
   };
 }
 
 export async function updateBusinessSchedule(
   db,
-  { workDays, slotTimes }
+  { workDays, slotTimes, changeNoticeHours }
 ) {
   await db
     .prepare(
       `UPDATE business_schedule
        SET work_days_json = ?,
            slot_times_json = ?,
+           change_notice_hours = ?,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = 1`
     )
-    .bind(JSON.stringify(workDays), JSON.stringify(slotTimes))
+    .bind(
+      JSON.stringify(workDays),
+      JSON.stringify(slotTimes),
+      changeNoticeHours
+    )
     .run();
 
   return getBusinessSchedule(db);
