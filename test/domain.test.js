@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildVisitSlots,
   buildHelpText,
+  canCustomerChangeAppointment,
   formatAdminRequest,
   formatAppointmentReminder,
   formatBusinessSchedule,
@@ -234,6 +235,23 @@ test("business schedule is displayed in Russian", () => {
 
   assert.match(text, /Пн, Ср, Пт/);
   assert.match(text, /09:00, 15:30/);
+});
+
+test("appointment changes respect the configured notice period", () => {
+  const now = new Date("2026-12-19T10:00:00.000Z");
+
+  assert.equal(
+    canCustomerChangeAppointment("2026-12-19T13:00:00.000Z", now, 2),
+    true
+  );
+  assert.equal(
+    canCustomerChangeAppointment("2026-12-19T12:00:00.000Z", now, 2),
+    false
+  );
+  assert.equal(
+    canCustomerChangeAppointment("2026-12-19T10:01:00.000Z", now, 0),
+    true
+  );
 });
 
 test("help explains the first working scenario", () => {
