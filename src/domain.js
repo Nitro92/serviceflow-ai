@@ -11,6 +11,7 @@ export const DEFAULT_BUSINESS_SCHEDULE = Object.freeze({
   slotTimes: Object.freeze(["10:00", "12:00", "14:00", "16:00"]),
   horizonDays: 14,
   slotLimit: 12,
+  changeNoticeHours: 2,
 });
 
 const WEEKDAY_LABELS = Object.freeze({
@@ -318,16 +319,43 @@ export function formatBusinessSchedule(schedule = DEFAULT_BUSINESS_SCHEDULE) {
   const slotTimes = Array.isArray(schedule.slotTimes)
     ? schedule.slotTimes
     : DEFAULT_BUSINESS_SCHEDULE.slotTimes;
+  const changeNoticeHours = Number.isInteger(schedule.changeNoticeHours)
+    ? schedule.changeNoticeHours
+    : DEFAULT_BUSINESS_SCHEDULE.changeNoticeHours;
 
   return [
     "⚙️ Расписание автосервиса",
     "",
     `Рабочие дни: ${workDays.map((day) => WEEKDAY_LABELS[day]).join(", ")}`,
     `Время приёма: ${slotTimes.join(", ")}`,
+    changeNoticeHours === 0
+      ? "Изменение записи клиентом: без ограничения по времени"
+      : `Изменение записи клиентом: не позднее чем за ${changeNoticeHours} ч`,
     "Часовой пояс: Москва",
     "",
     "Нажмите на день, чтобы включить или выключить его.",
   ].join("\n");
+}
+
+export function canCustomerChangeAppointment(
+  scheduledAt,
+  currentTime,
+  changeNoticeHours = DEFAULT_BUSINESS_SCHEDULE.changeNoticeHours
+) {
+  const scheduledTime = new Date(scheduledAt).getTime();
+  const nowTime = new Date(currentTime).getTime();
+  const noticeHours = Number(changeNoticeHours);
+
+  if (
+    !Number.isFinite(scheduledTime) ||
+    !Number.isFinite(nowTime) ||
+    !Number.isInteger(noticeHours) ||
+    noticeHours < 0
+  ) {
+    return false;
+  }
+
+  return scheduledTime > nowTime + noticeHours * 60 * 60_000;
 }
 
 export function formatServiceList(services) {
