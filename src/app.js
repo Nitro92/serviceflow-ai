@@ -21,6 +21,7 @@ import {
 import { analyzeServiceProblem } from "./ai.js";
 import {
   clearConversationState,
+  cancelCustomerAppointment,
   confirmCustomerAppointment,
   createServiceRequest,
   getBusinessSchedule,
@@ -46,6 +47,7 @@ import {
 
 const defaultRepository = {
   clearConversationState,
+  cancelCustomerAppointment,
   confirmCustomerAppointment,
   createServiceRequest,
   getBusinessSchedule,
@@ -239,6 +241,25 @@ function customerRescheduleSlotMenu(requestId, slots) {
   return { inline_keyboard: rows };
 }
 
+function appointmentCancellationConfirmationMenu(requestId) {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: "✅ Да, отменить визит",
+          callback_data: `appointment:${requestId}:cancel_confirm`,
+        },
+      ],
+      [
+        {
+          text: "↩️ Нет, оставить запись",
+          callback_data: `appointment:${requestId}:cancel_keep`,
+        },
+      ],
+    ],
+  };
+}
+
 export async function handleTelegramUpdate(
   update,
   env,
@@ -290,6 +311,142 @@ export async function handleTelegramUpdate(
     const appointmentSlotMatch = callbackData.match(
       /^appointment:(\d+):slot:(\d+)$/
     );
+    const appointmentCancelMatch = callbackData.match(
+      /^appointment:(\d+):cancel$/
+    );
+    const appointmentCancelConfirmMatch = callbackData.match(
+      /^appointment:(\d+):cancel_confirm$/
+    );
+    const appointmentCancelKeepMatch = callbackData.match(
+      /^appointment:(\d+):cancel_keep$/
+    );
+
+    if (appointmentCancelMatch) {
+      const requestId = Number(appointmentCancelMatch[1]);
+      const serviceRequest =
+        await repository.getCustomerScheduledRequest(
+          env.DB,
+          requestId,
+          callback.from?.id
+        );
+
+      if (!serviceRequest) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Запись недоступна для отмены"
+        );
+        return { handled: true, action: "appointment_cancel_rejected" };
+      }
+
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id,
+        "awaiting_appointment_cancel_reason",
+        { requestId },
+        15
+      );
+      await answerCallback(telegramApi, callback.id, "Укажите причину");
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `❌ Отмена визита по заявке #${requestId}`,
+          "Кратко напишите причину отмены одним сообщением.",
+        ].join("\n"),
+        cancelMenu
+      );
+      return { handled: true, action: "appointment_cancel_reason_started", requestId };
+    }
+
+    if (appointmentCancelKeepMatch) {
+      const requestId = Number(appointmentCancelKeepMatch[1]);
+      const state = await repository.getConversationState(
+        env.DB,
+        callback.from?.id
+      );
+      if (
+        state?.step !== "awaiting_appointment_cancel_confirmation" ||
+        Number(state.payload?.requestId) !== requestId
+      ) {
+        await answerCallback(telegramApi, callback.id, "Действие устарело");
+        return { handled: true, action: "appointment_cancel_keep_rejected" };
+      }
+
+      await repository.clearConversationState(env.DB, callback.from?.id);
+      await answerCallback(telegramApi, callback.id, "Запись сохранена");
+      await editReplyMarkup(
+        telegramApi,
+        callbackChatId,
+        callback.message.message_id,
+        { inline_keyboard: [] }
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        `↩️ Визит по заявке #${requestId} оставлен без изменений.`
+      );
+      return { handled: true, action: "appointment_cancel_kept", requestId };
+    }
+
+    if (appointmentCancelConfirmMatch) {
+      const requestId = Number(appointmentCancelConfirmMatch[1]);
+      const state = await repository.getConversationState(
+        env.DB,
+        callback.from?.id
+      );
+      if (
+        state?.step !== "awaiting_appointment_cancel_confirmation" ||
+        Number(state.payload?.requestId) !== requestId
+      ) {
+        await answerCallback(telegramApi, callback.id, "Действие устарело");
+        return { handled: true, action: "appointment_cancel_confirmation_rejected" };
+      }
+
+      const serviceRequest = await repository.cancelCustomerAppointment(
+        env.DB,
+        requestId,
+        callback.from?.id,
+        state.payload.reason
+      );
+      await repository.clearConversationState(env.DB, callback.from?.id);
+
+      if (!serviceRequest) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Запись уже изменилась"
+        );
+        return { handled: true, action: "appointment_cancel_confirmation_rejected" };
+      }
+
+      await answerCallback(telegramApi, callback.id, "Визит отменён");
+      await editReplyMarkup(
+        telegramApi,
+        callbackChatId,
+        callback.message.message_id,
+        { inline_keyboard: [] }
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        `✅ Визит по заявке #${requestId} отменён. Время снова свободно.`,
+        mainMenu(callbackChatId, env.ADMIN_CHAT_ID)
+      );
+      if (env.ADMIN_CHAT_ID) {
+        await send(
+          telegramApi,
+          env.ADMIN_CHAT_ID,
+          [
+            `❌ Клиент отменил визит по заявке #${requestId}`,
+            `Клиент: ${serviceRequest.first_name || "не указан"}`,
+            `Время: ${formatVisitDateTime(serviceRequest.scheduled_at)} (МСК)`,
+            `Причина: ${serviceRequest.customer_cancel_reason}`,
+          ].join("\n")
+        );
+      }
+      return { handled: true, action: "appointment_cancelled", requestId };
+    }
 
     if (appointmentConfirmMatch) {
       const requestId = Number(appointmentConfirmMatch[1]);
@@ -943,10 +1100,65 @@ export async function handleTelegramUpdate(
         ? "Назначение визита отменено."
         : currentState?.step === "awaiting_business_schedule_times"
           ? "Изменение расписания отменено."
+          : currentState?.step?.startsWith("awaiting_appointment_cancel_")
+            ? "Отмена визита прервана. Запись сохранена."
           : "Создание заявки отменено.",
       userMenu
     );
     return { handled: true, action: "request_cancelled" };
+  }
+
+  if (command.type === "message") {
+    const appointmentCancelState =
+      await repository.getConversationState(
+        env.DB,
+        message.from.id
+      );
+
+    if (
+      appointmentCancelState?.step ===
+      "awaiting_appointment_cancel_reason"
+    ) {
+      const reason = text.replace(/\s+/g, " ").trim();
+      if (reason.length < 3 || reason.length > 200) {
+        await send(
+          telegramApi,
+          chatId,
+          "Причина должна содержать от 3 до 200 символов.",
+          cancelMenu
+        );
+        return { handled: true, action: "appointment_cancel_reason_invalid" };
+      }
+
+      const requestId = Number(
+        appointmentCancelState.payload?.requestId
+      );
+      await repository.setConversationState(
+        env.DB,
+        message.from.id,
+        "awaiting_appointment_cancel_confirmation",
+        { requestId, reason },
+        15
+      );
+      await send(
+        telegramApi,
+        chatId,
+        [
+          `Подтвердите отмену визита по заявке #${requestId}.`,
+          `Причина: ${reason}`,
+          "После подтверждения время станет доступно другим клиентам.",
+        ].join("\n"),
+        {
+          reply_markup:
+            appointmentCancellationConfirmationMenu(requestId),
+        }
+      );
+      return {
+        handled: true,
+        action: "appointment_cancel_confirmation_requested",
+        requestId,
+      };
+    }
   }
 
   if (

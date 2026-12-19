@@ -11,7 +11,7 @@ export default {
       return Response.json({
         name: "ServiceFlow AI",
         status: "running",
-        version: "0.8.0",
+        version: "0.9.0",
       });
     }
 
