@@ -190,6 +190,48 @@ export function formatVisitDateTime(value) {
     .replace(",", "");
 }
 
+export function buildVisitSlots(
+  now = new Date(),
+  { days = 7, hours = [10, 12, 14, 16], limit = 12 } = {}
+) {
+  const slots = [];
+  const current = moscowDateParts(now);
+  const firstDay = Date.UTC(current.year, current.month - 1, current.day);
+  const minimumTime = now.getTime() + 60 * 60_000;
+
+  for (let dayOffset = 0; dayOffset < days; dayOffset += 1) {
+    const day = new Date(firstDay + dayOffset * 86_400_000);
+
+    for (const hour of hours) {
+      const timestamp = Date.UTC(
+        day.getUTCFullYear(),
+        day.getUTCMonth(),
+        day.getUTCDate(),
+        hour
+      ) - MOSCOW_UTC_OFFSET_MINUTES * 60_000;
+
+      if (timestamp <= minimumTime) continue;
+
+      const value = new Date(timestamp).toISOString();
+      const label = new Intl.DateTimeFormat("ru-RU", {
+        timeZone: "Europe/Moscow",
+        weekday: "short",
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+        .format(new Date(timestamp))
+        .replace(",", " •");
+
+      slots.push({ value, label });
+      if (slots.length >= limit) return slots;
+    }
+  }
+
+  return slots;
+}
+
 export function formatServiceList(services) {
   if (!Array.isArray(services) || services.length === 0) {
     return "Список услуг пока не заполнен.";
