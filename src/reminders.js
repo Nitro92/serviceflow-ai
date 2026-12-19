@@ -1,4 +1,7 @@
-import { formatAppointmentReminder } from "./domain.js";
+import {
+  appointmentActionMenu,
+  formatAppointmentReminder,
+} from "./domain.js";
 import {
   claimAppointmentReminder,
   listDueAppointmentReminders,
@@ -58,7 +61,13 @@ export async function processAppointmentReminders(
           reminder.id,
           reminder.scheduled_at,
           reminder.reminder_type
-        )
+        ),
+        {
+          reply_markup: appointmentActionMenu(
+            reminder.id,
+            Boolean(reminder.customer_confirmed_at)
+          ),
+        }
       );
       sent += 1;
     } catch (error) {

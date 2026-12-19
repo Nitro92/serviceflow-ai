@@ -478,6 +478,24 @@ export function formatAppointmentReminder(
   ].join("\n");
 }
 
+export function appointmentActionMenu(requestId, confirmed = false) {
+  const buttons = [];
+
+  if (!confirmed) {
+    buttons.push({
+      text: "✅ Подтвердить визит",
+      callback_data: `appointment:${requestId}:confirm`,
+    });
+  }
+
+  buttons.push({
+    text: "🔄 Перенести визит",
+    callback_data: `appointment:${requestId}:reschedule`,
+  });
+
+  return { inline_keyboard: [buttons] };
+}
+
 function statusLabel(status) {
   return {
     new: "🟦 Новая",
