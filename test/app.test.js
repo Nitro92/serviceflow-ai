@@ -493,7 +493,13 @@ test("admin can update appointment times", async () => {
 
   assert.equal(result.action, "business_schedule_times_updated");
   assert.deepEqual(savedSchedule.slotTimes, ["09:30", "13:00", "17:30"]);
-  assert.match(dependencies.messages[0].text, /09:30, 13:00, 17:30/);
+  assert.equal(dependencies.messages.length, 2);
+  assert.match(dependencies.messages[0].text, /обновлено/);
+  assert.match(dependencies.messages[1].text, /09:30, 13:00, 17:30/);
+  assert.equal(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[2][0].text,
+    "🕐 Изменить время приёма"
+  );
 });
 
 test("admin can switch to custom appointment time", async () => {
