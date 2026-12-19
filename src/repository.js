@@ -185,9 +185,17 @@ export async function scheduleServiceRequest(
     .prepare(
       `UPDATE service_requests
        SET scheduled_at = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND status = 'accepted'`
+       WHERE id = ?
+         AND status = 'accepted'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM service_requests occupied
+           WHERE occupied.scheduled_at = ?
+             AND occupied.status IN ('accepted', 'in_progress')
+             AND occupied.id <> ?
+         )`
     )
-    .bind(scheduledAt, requestId)
+    .bind(scheduledAt, requestId, scheduledAt, requestId)
     .run();
 
   if (Number(result.meta?.changes || 0) === 0) return null;
@@ -205,6 +213,22 @@ export async function scheduleServiceRequest(
     )
     .bind(requestId)
     .first();
+}
+
+export async function listBookedAppointmentTimes(db, fromAt) {
+  const result = await db
+    .prepare(
+      `SELECT scheduled_at
+       FROM service_requests
+       WHERE scheduled_at IS NOT NULL
+         AND scheduled_at >= ?
+         AND status IN ('accepted', 'in_progress')
+       ORDER BY scheduled_at`
+    )
+    .bind(fromAt)
+    .all();
+
+  return (result.results || []).map((row) => row.scheduled_at);
 }
 
 export async function getConversationState(

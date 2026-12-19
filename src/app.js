@@ -1,4 +1,5 @@
 import {
+  buildVisitSlots,
   buildHelpText,
   formatAdminRequest,
   formatActiveRequest,
@@ -21,6 +22,7 @@ import {
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
+  listBookedAppointmentTimes,
   scheduleServiceRequest,
   setConversationState,
   updateCustomerPhone,
@@ -40,6 +42,7 @@ const defaultRepository = {
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
+  listBookedAppointmentTimes,
   scheduleServiceRequest,
   setConversationState,
   updateCustomerPhone,
@@ -147,6 +150,28 @@ function adminStatusMenu(requestId, status = "new") {
   return { inline_keyboard: actions[status] || [] };
 }
 
+function appointmentSlotMenu(requestId, slots) {
+  const rows = [];
+  for (let index = 0; index < slots.length; index += 2) {
+    rows.push(
+      slots.slice(index, index + 2).map((slot) => ({
+        text: slot.label,
+        callback_data: `request:${requestId}:slot:${Math.floor(
+          new Date(slot.value).getTime() / 60_000
+        )}`,
+      }))
+    );
+  }
+
+  rows.push([
+    {
+      text: "✍️ Другая дата и время",
+      callback_data: `request:${requestId}:custom_schedule`,
+    },
+  ]);
+  return { inline_keyboard: rows };
+}
+
 export async function handleTelegramUpdate(
   update,
   env,
@@ -177,9 +202,18 @@ export async function handleTelegramUpdate(
     const scheduleMatch = callbackData.match(
       /^request:(\d+):schedule$/
     );
+    const customScheduleMatch = callbackData.match(
+      /^request:(\d+):custom_schedule$/
+    );
+    const slotMatch = callbackData.match(
+      /^request:(\d+):slot:(\d+)$/
+    );
 
     if (
-      (!statusMatch && !scheduleMatch) ||
+      (!statusMatch &&
+        !scheduleMatch &&
+        !customScheduleMatch &&
+        !slotMatch) ||
       !env.ADMIN_CHAT_ID ||
       String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
     ) {
@@ -193,6 +227,42 @@ export async function handleTelegramUpdate(
 
     if (scheduleMatch) {
       const requestId = Number(scheduleMatch[1]);
+      const currentTime = now();
+      const bookedTimes = new Set(
+        await repository.listBookedAppointmentTimes(
+          env.DB,
+          currentTime.toISOString()
+        )
+      );
+      const slots = buildVisitSlots(currentTime).filter(
+        (slot) => !bookedTimes.has(slot.value)
+      );
+
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        "Выберите свободное время"
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `📅 Свободное время по заявке #${requestId}`,
+          "Выберите подходящий интервал по Москве.",
+        ].join("\n"),
+        { reply_markup: appointmentSlotMenu(requestId, slots) }
+      );
+
+      return {
+        handled: true,
+        action: "appointment_slots_shown",
+        requestId,
+        slots: slots.length,
+      };
+    }
+
+    if (customScheduleMatch) {
+      const requestId = Number(customScheduleMatch[1]);
       await repository.setConversationState(
         env.DB,
         callback.from?.id || callbackChatId,
@@ -218,8 +288,67 @@ export async function handleTelegramUpdate(
 
       return {
         handled: true,
-        action: "request_schedule_started",
+        action: "custom_schedule_started",
         requestId,
+      };
+    }
+
+    if (slotMatch) {
+      const requestId = Number(slotMatch[1]);
+      const scheduledAt = new Date(
+        Number(slotMatch[2]) * 60_000
+      ).toISOString();
+      const serviceRequest = await repository.scheduleServiceRequest(
+        env.DB,
+        requestId,
+        scheduledAt
+      );
+
+      if (!serviceRequest) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Это время уже занято или статус заявки изменён"
+        );
+        return { handled: true, action: "appointment_slot_rejected" };
+      }
+
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        "Визит назначен"
+      );
+      await editReplyMarkup(
+        telegramApi,
+        callbackChatId,
+        callback.message.message_id,
+        { inline_keyboard: [] }
+      );
+      const notification = formatScheduleNotification(
+        requestId,
+        serviceRequest.scheduled_at
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        `✅ Время сохранено.\n${notification}`,
+        mainMenu(callbackChatId, env.ADMIN_CHAT_ID)
+      );
+      await send(
+        telegramApi,
+        serviceRequest.customer_telegram_user_id,
+        notification,
+        mainMenu(
+          serviceRequest.customer_telegram_user_id,
+          env.ADMIN_CHAT_ID
+        )
+      );
+
+      return {
+        handled: true,
+        action: "request_scheduled_from_slot",
+        requestId,
+        scheduledAt: serviceRequest.scheduled_at,
       };
     }
 
@@ -498,7 +627,7 @@ export async function handleTelegramUpdate(
         await send(
           telegramApi,
           chatId,
-          "Не удалось назначить визит: заявка уже изменила статус.",
+          "Не удалось назначить визит: время занято или статус заявки изменён.",
           userMenu
         );
         return { handled: true, action: "request_schedule_rejected" };

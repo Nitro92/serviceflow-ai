@@ -20,6 +20,9 @@ function createDependencies() {
     async listActiveRequests() {
       return [];
     },
+    async listBookedAppointmentTimes() {
+      return [];
+    },
     async upsertCustomer() {
       return { id: 7 };
     },
@@ -342,23 +345,12 @@ test("admin can accept a new request", async () => {
   );
 });
 
-test("admin can start scheduling an accepted request", async () => {
+test("admin sees free appointment slots", async () => {
   const dependencies = createDependencies();
-  let savedState;
-  dependencies.repository.setConversationState = async (
-    db,
-    telegramUserId,
-    step,
-    payload,
-    ttlMinutes
-  ) => {
-    savedState = {
-      telegramUserId,
-      step,
-      payload,
-      ttlMinutes,
-    };
-  };
+  dependencies.now = () => new Date("2026-12-18T06:00:00.000Z");
+  dependencies.repository.listBookedAppointmentTimes = async () => [
+    "2026-12-18T09:00:00.000Z",
+  ];
 
   const result = await handleTelegramUpdate(
     {
@@ -383,16 +375,134 @@ test("admin can start scheduling an accepted request", async () => {
 
   assert.deepEqual(result, {
     handled: true,
-    action: "request_schedule_started",
+    action: "appointment_slots_shown",
     requestId: 42,
+    slots: 11,
   });
+  const keyboard =
+    dependencies.messages[1].options.reply_markup.inline_keyboard;
+  assert.match(dependencies.messages[1].text, /Свободное время/);
+  assert.equal(
+    keyboard.flat().some((button) =>
+      button.callback_data.includes(":slot:")
+    ),
+    true
+  );
+  assert.equal(
+    keyboard.flat().some(
+      (button) =>
+        button.callback_data === "request:42:slot:29959740"
+    ),
+    false
+  );
+  assert.equal(
+    keyboard.at(-1)[0].text,
+    "✍️ Другая дата и время"
+  );
+});
+
+test("admin can switch to custom appointment time", async () => {
+  const dependencies = createDependencies();
+  let savedState;
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step,
+    payload,
+    ttlMinutes
+  ) => {
+    savedState = { telegramUserId, step, payload, ttlMinutes };
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-custom-schedule",
+        data: "request:42:custom_schedule",
+        from: { id: 999 },
+        message: { message_id: 58, chat: { id: 999 } },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "custom_schedule_started");
   assert.deepEqual(savedState, {
     telegramUserId: 999,
     step: "awaiting_schedule_datetime",
     payload: { requestId: 42 },
     ttlMinutes: 15,
   });
-  assert.match(dependencies.messages[1].text, /18\.12\.2026 10:30/);
+  assert.match(dependencies.messages[1].text, /дату и время/);
+});
+
+test("admin selects a free slot and customer is notified", async () => {
+  const dependencies = createDependencies();
+  const epochMinutes = Math.floor(
+    new Date("2026-12-19T07:00:00.000Z").getTime() / 60_000
+  );
+  dependencies.repository.scheduleServiceRequest = async (
+    db,
+    requestId,
+    scheduledAt
+  ) => ({
+    id: requestId,
+    scheduled_at: scheduledAt,
+    customer_telegram_user_id: "200",
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-slot",
+        data: `request:42:slot:${epochMinutes}`,
+        from: { id: 999 },
+        message: { message_id: 59, chat: { id: 999 } },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_scheduled_from_slot");
+  assert.equal(result.scheduledAt, "2026-12-19T07:00:00.000Z");
+  assert.equal(dependencies.messages.length, 4);
+  assert.equal(dependencies.messages[3].chatId, "200");
+  assert.match(dependencies.messages[3].text, /19\.12\.2026 10:00/);
+});
+
+test("occupied slot selection is rejected", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.scheduleServiceRequest = async () => null;
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-busy-slot",
+        data: "request:42:slot:29975040",
+        from: { id: 999 },
+        message: { message_id: 60, chat: { id: 999 } },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_slot_rejected");
+  assert.match(dependencies.messages[0].text, /уже занято/);
 });
 
 test("admin schedules a visit and customer is notified", async () => {
