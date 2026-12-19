@@ -1,6 +1,7 @@
 import {
   buildVisitSlots,
   appointmentActionMenu,
+  canCustomerChangeAppointment,
   buildHelpText,
   formatBusinessSchedule,
   formatAdminRequest,
@@ -77,6 +78,12 @@ const BUTTONS = Object.freeze({
   adminRequests: "📥 Активные заявки",
   businessSchedule: "⚙️ Расписание",
 });
+
+function businessChangeNoticeHours(schedule) {
+  return Number.isInteger(schedule?.changeNoticeHours)
+    ? schedule.changeNoticeHours
+    : 2;
+}
 
 function mainMenu(chatId, adminChatId) {
   const keyboard = [
@@ -157,8 +164,18 @@ const scheduleTimesMenu = {
   },
 };
 
+const changeNoticeMenu = {
+  reply_markup: {
+    keyboard: [[{ text: BUTTONS.cancel }]],
+    resize_keyboard: true,
+    one_time_keyboard: true,
+    input_field_placeholder: "2",
+  },
+};
+
 function businessScheduleMenu(schedule) {
   const activeDays = new Set(schedule.workDays);
+  const changeNoticeHours = businessChangeNoticeHours(schedule);
   const dayLabels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
   const dayButtons = dayLabels.map((label, index) => {
     const day = index + 1;
@@ -176,6 +193,12 @@ function businessScheduleMenu(schedule) {
         {
           text: "🕐 Изменить время приёма",
           callback_data: "business_schedule:times",
+        },
+      ],
+      [
+        {
+          text: `⏳ Изменение записи: ${changeNoticeHours} ч`,
+          callback_data: "business_schedule:change_notice",
         },
       ],
     ],
@@ -302,6 +325,9 @@ export async function handleTelegramUpdate(
     const businessTimesMatch = callbackData.match(
       /^business_schedule:times$/
     );
+    const businessChangeNoticeMatch = callbackData.match(
+      /^business_schedule:change_notice$/
+    );
     const appointmentConfirmMatch = callbackData.match(
       /^appointment:(\d+):confirm$/
     );
@@ -337,6 +363,29 @@ export async function handleTelegramUpdate(
           "Запись недоступна для отмены"
         );
         return { handled: true, action: "appointment_cancel_rejected" };
+      }
+
+
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const changeNoticeHours = businessChangeNoticeHours(businessSchedule);
+      if (
+        !canCustomerChangeAppointment(
+          serviceRequest.scheduled_at,
+          now(),
+          changeNoticeHours
+        )
+      ) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Слишком поздно для отмены"
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          `До визита осталось меньше ${changeNoticeHours} ч. Для отмены свяжитесь с администратором.`
+        );
+        return { handled: true, action: "appointment_cancel_too_late", requestId };
       }
 
       await repository.setConversationState(
@@ -403,12 +452,32 @@ export async function handleTelegramUpdate(
         return { handled: true, action: "appointment_cancel_confirmation_rejected" };
       }
 
-      const serviceRequest = await repository.cancelCustomerAppointment(
+      const currentRequest = await repository.getCustomerScheduledRequest(
+        env.DB,
+        requestId,
+        callback.from?.id
+      );
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const changeNoticeHours = businessChangeNoticeHours(businessSchedule);
+      const currentTime = now();
+      const changeDeadline = new Date(
+        currentTime.getTime() +
+          changeNoticeHours * 60 * 60_000
+      ).toISOString();
+      const changeAllowed = currentRequest && canCustomerChangeAppointment(
+        currentRequest.scheduled_at,
+        currentTime,
+        changeNoticeHours
+      );
+      const serviceRequest = changeAllowed
+        ? await repository.cancelCustomerAppointment(
         env.DB,
         requestId,
         callback.from?.id,
-        state.payload.reason
-      );
+        state.payload.reason,
+        changeDeadline
+      )
+        : null;
       await repository.clearConversationState(env.DB, callback.from?.id);
 
       if (!serviceRequest) {
@@ -510,6 +579,29 @@ export async function handleTelegramUpdate(
         return { handled: true, action: "appointment_reschedule_rejected" };
       }
 
+
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const changeNoticeHours = businessChangeNoticeHours(businessSchedule);
+      if (
+        !canCustomerChangeAppointment(
+          serviceRequest.scheduled_at,
+          now(),
+          changeNoticeHours
+        )
+      ) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Слишком поздно для переноса"
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          `До визита осталось меньше ${changeNoticeHours} ч. Для переноса свяжитесь с администратором.`
+        );
+        return { handled: true, action: "appointment_reschedule_too_late", requestId };
+      }
+
       const currentTime = now();
       const bookedTimes = new Set(
         await repository.listBookedAppointmentTimes(
@@ -517,7 +609,6 @@ export async function handleTelegramUpdate(
           currentTime.toISOString()
         )
       );
-      const businessSchedule = await repository.getBusinessSchedule(env.DB);
       const slots = buildVisitSlots(currentTime, businessSchedule).filter(
         (slot) =>
           slot.value !== serviceRequest.scheduled_at &&
@@ -575,12 +666,18 @@ export async function handleTelegramUpdate(
         );
         return { handled: true, action: "appointment_reschedule_slot_expired" };
       }
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const changeNoticeHours = businessChangeNoticeHours(businessSchedule);
+      const changeDeadline = new Date(
+        now().getTime() + changeNoticeHours * 60 * 60_000
+      ).toISOString();
       const serviceRequest =
         await repository.rescheduleCustomerAppointment(
           env.DB,
           requestId,
           callback.from?.id,
-          scheduledAt
+          scheduledAt,
+          changeDeadline
         );
 
       if (!serviceRequest) {
@@ -639,7 +736,8 @@ export async function handleTelegramUpdate(
         !customScheduleMatch &&
         !slotMatch &&
         !businessDayMatch &&
-        !businessTimesMatch) ||
+        !businessTimesMatch &&
+        !businessChangeNoticeMatch) ||
       !env.ADMIN_CHAT_ID ||
       String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
     ) {
@@ -715,6 +813,29 @@ export async function handleTelegramUpdate(
         scheduleTimesMenu
       );
       return { handled: true, action: "business_schedule_times_started" };
+    }
+
+
+    if (businessChangeNoticeMatch) {
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id || callbackChatId,
+        "awaiting_business_change_notice",
+        {},
+        15
+      );
+      await answerCallback(telegramApi, callback.id, "Введите количество часов");
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          "⏳ За сколько часов клиенту запретить перенос и отмену?",
+          "Введите целое число от 0 до 168.",
+          "0 — разрешить изменение записи в любое время до визита.",
+        ].join("\n"),
+        changeNoticeMenu
+      );
+      return { handled: true, action: "business_change_notice_started" };
     }
 
     if (scheduleMatch) {
@@ -1100,6 +1221,8 @@ export async function handleTelegramUpdate(
         ? "Назначение визита отменено."
         : currentState?.step === "awaiting_business_schedule_times"
           ? "Изменение расписания отменено."
+          : currentState?.step === "awaiting_business_change_notice"
+            ? "Изменение правила записи отменено."
           : currentState?.step?.startsWith("awaiting_appointment_cancel_")
             ? "Отмена визита прервана. Запись сохранена."
           : "Создание заявки отменено.",
@@ -1208,6 +1331,39 @@ export async function handleTelegramUpdate(
         handled: true,
         action: "business_schedule_times_updated",
         slotTimes: updated.slotTimes,
+      };
+    }
+
+
+    if (scheduleState?.step === "awaiting_business_change_notice") {
+      const value = Number(command.text);
+      if (!/^\d{1,3}$/.test(command.text) || !Number.isInteger(value) || value > 168) {
+        await send(
+          telegramApi,
+          chatId,
+          "Введите целое число от 0 до 168.",
+          changeNoticeMenu
+        );
+        return { handled: true, action: "business_change_notice_invalid" };
+      }
+
+      const schedule = await repository.getBusinessSchedule(env.DB);
+      const updated = await repository.updateBusinessSchedule(env.DB, {
+        ...schedule,
+        changeNoticeHours: value,
+      });
+      await repository.clearConversationState(env.DB, message.from.id);
+      await send(telegramApi, chatId, "✅ Правило изменения записи обновлено.", userMenu);
+      await send(
+        telegramApi,
+        chatId,
+        formatBusinessSchedule(updated),
+        { reply_markup: businessScheduleMenu(updated) }
+      );
+      return {
+        handled: true,
+        action: "business_change_notice_updated",
+        changeNoticeHours: updated.changeNoticeHours,
       };
     }
 
