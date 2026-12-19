@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  buildVisitSlots,
   buildHelpText,
   formatAdminRequest,
   formatCustomerRequests,
@@ -167,6 +168,18 @@ test("schedule notification includes Moscow date and request", () => {
   assert.match(text, /#42/);
   assert.match(text, /18\.12\.2026 10:30/);
   assert.match(text, /МСК/);
+});
+
+test("visit slots use Moscow business hours and skip near time", () => {
+  const slots = buildVisitSlots(
+    new Date("2026-12-18T08:30:00.000Z"),
+    { days: 2, limit: 6 }
+  );
+
+  assert.equal(slots.length, 6);
+  assert.equal(slots[0].value, "2026-12-18T11:00:00.000Z");
+  assert.match(slots[0].label, /14:00/);
+  assert.equal(slots[1].value, "2026-12-18T13:00:00.000Z");
 });
 
 test("help explains the first working scenario", () => {
