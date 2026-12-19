@@ -69,6 +69,11 @@ test("appointment reminders are claimed and sent", async () => {
       .text,
     "🔄 Перенести визит"
   );
+  assert.equal(
+    dependencies.sentMessages[0].options.reply_markup.inline_keyboard[1][0]
+      .text,
+    "❌ Отменить визит"
+  );
   assert.equal(dependencies.releases.length, 0);
 });
 
@@ -92,6 +97,7 @@ test("a confirmed appointment reminder only offers rescheduling", async () => {
     dependencies.sentMessages[0].options.reply_markup.inline_keyboard;
   assert.equal(keyboard[0].length, 1);
   assert.equal(keyboard[0][0].text, "🔄 Перенести визит");
+  assert.equal(keyboard[1][0].text, "❌ Отменить визит");
 });
 
 test("an already claimed reminder is skipped", async () => {

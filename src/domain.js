@@ -493,7 +493,17 @@ export function appointmentActionMenu(requestId, confirmed = false) {
     callback_data: `appointment:${requestId}:reschedule`,
   });
 
-  return { inline_keyboard: [buttons] };
+  return {
+    inline_keyboard: [
+      buttons,
+      [
+        {
+          text: "❌ Отменить визит",
+          callback_data: `appointment:${requestId}:cancel`,
+        },
+      ],
+    ],
+  };
 }
 
 function statusLabel(status) {

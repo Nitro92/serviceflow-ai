@@ -330,6 +330,49 @@ export async function rescheduleCustomerAppointment(
   };
 }
 
+export async function cancelCustomerAppointment(
+  db,
+  requestId,
+  telegramUserId,
+  reason
+) {
+  const result = await db
+    .prepare(
+      `UPDATE service_requests
+       SET status = 'cancelled',
+           customer_cancelled_at = CURRENT_TIMESTAMP,
+           customer_cancel_reason = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND status = 'accepted'
+         AND scheduled_at IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM customers c
+           WHERE c.id = service_requests.customer_id
+             AND c.telegram_user_id = ?
+         )`
+    )
+    .bind(reason, requestId, String(telegramUserId))
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+
+  return db
+    .prepare(
+      `SELECT
+         r.id,
+         r.scheduled_at,
+         r.customer_cancel_reason,
+         c.first_name
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
+}
+
 export async function listBookedAppointmentTimes(db, fromAt) {
   const result = await db
     .prepare(

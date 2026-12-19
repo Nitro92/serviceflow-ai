@@ -45,6 +45,9 @@ function createDependencies() {
     },
     async setConversationState() {},
     async clearConversationState() {},
+    async cancelCustomerAppointment() {
+      return null;
+    },
     async updateCustomerPhone() {},
     async scheduleServiceRequest() {
       return null;
@@ -866,6 +869,146 @@ test("customer appointment action is rejected when ownership does not match", as
   assert.equal(result.action, "appointment_confirmation_rejected");
   assert.equal(dependencies.messages.length, 1);
   assert.match(dependencies.messages[0].text, /запись изменилась/);
+});
+
+test("customer can start appointment cancellation", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getCustomerScheduledRequest = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-21T07:00:00.000Z",
+  });
+  let savedState;
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step,
+    payload,
+    ttlMinutes
+  ) => {
+    savedState = { telegramUserId, step, payload, ttlMinutes };
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-cancel-visit",
+        data: "appointment:42:cancel",
+        from: { id: 200 },
+        message: { message_id: 75, chat: { id: 200 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_cancel_reason_started");
+  assert.deepEqual(savedState, {
+    telegramUserId: 200,
+    step: "awaiting_appointment_cancel_reason",
+    payload: { requestId: 42 },
+    ttlMinutes: 15,
+  });
+  assert.match(dependencies.messages[1].text, /причину отмены/);
+});
+
+test("customer cancellation reason requires final confirmation", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_appointment_cancel_reason",
+    payload: { requestId: 42 },
+  });
+  let savedState;
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step,
+    payload
+  ) => {
+    savedState = { telegramUserId, step, payload };
+  };
+
+  const result = await handleTelegramUpdate(
+    createUpdate("Планы изменились"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_cancel_confirmation_requested");
+  assert.deepEqual(savedState, {
+    telegramUserId: 200,
+    step: "awaiting_appointment_cancel_confirmation",
+    payload: { requestId: 42, reason: "Планы изменились" },
+  });
+  const keyboard =
+    dependencies.messages[0].options.reply_markup.inline_keyboard;
+  assert.equal(keyboard[0][0].text, "✅ Да, отменить визит");
+  assert.equal(keyboard[1][0].text, "↩️ Нет, оставить запись");
+});
+
+test("customer confirms cancellation and admin is notified", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_appointment_cancel_confirmation",
+    payload: { requestId: 42, reason: "Планы изменились" },
+  });
+  dependencies.repository.cancelCustomerAppointment = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-21T07:00:00.000Z",
+    customer_cancel_reason: "Планы изменились",
+    first_name: "Иван",
+  });
+  let cleared = false;
+  dependencies.repository.clearConversationState = async () => {
+    cleared = true;
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-confirm-cancel",
+        data: "appointment:42:cancel_confirm",
+        from: { id: 200 },
+        message: { message_id: 76, chat: { id: 200 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.deepEqual(result, {
+    handled: true,
+    action: "appointment_cancelled",
+    requestId: 42,
+  });
+  assert.equal(cleared, true);
+  assert.match(dependencies.messages[2].text, /время снова свободно/i);
+  assert.equal(dependencies.messages[3].chatId, "999");
+  assert.match(dependencies.messages[3].text, /Планы изменились/);
+  assert.match(dependencies.messages[3].text, /21\.12\.2026 10:00/);
+});
+
+test("customer can keep the appointment at final cancellation step", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_appointment_cancel_confirmation",
+    payload: { requestId: 42, reason: "Планы изменились" },
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-keep-visit",
+        data: "appointment:42:cancel_keep",
+        from: { id: 200 },
+        message: { message_id: 77, chat: { id: 200 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_cancel_kept");
+  assert.match(dependencies.messages[2].text, /оставлен без изменений/);
 });
 
 test("request button starts a guided request", async () => {
