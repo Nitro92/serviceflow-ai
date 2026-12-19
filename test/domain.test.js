@@ -5,12 +5,14 @@ import {
   buildVisitSlots,
   buildHelpText,
   formatAdminRequest,
+  formatBusinessSchedule,
   formatCustomerRequests,
   formatRequestConfirmation,
   formatScheduleNotification,
   formatServiceList,
   normalizeText,
   parseCommand,
+  parseScheduleTimes,
   parseVisitDateTime,
   validateProblemText,
 } from "../src/domain.js";
@@ -180,6 +182,40 @@ test("visit slots use Moscow business hours and skip near time", () => {
   assert.equal(slots[0].value, "2026-12-18T11:00:00.000Z");
   assert.match(slots[0].label, /14:00/);
   assert.equal(slots[1].value, "2026-12-18T13:00:00.000Z");
+});
+
+test("visit slots skip closed weekdays", () => {
+  const slots = buildVisitSlots(
+    new Date("2026-12-19T15:00:00.000Z"),
+    {
+      workDays: [1, 2, 3, 4, 5, 6],
+      slotTimes: ["10:00"],
+      horizonDays: 3,
+      slotLimit: 3,
+    }
+  );
+
+  assert.equal(slots.length, 1);
+  assert.equal(slots[0].value, "2026-12-21T07:00:00.000Z");
+  assert.match(slots[0].label, /пн/);
+});
+
+test("schedule times are validated, normalized, and sorted", () => {
+  assert.deepEqual(parseScheduleTimes("17:30 9:00, 13:15 9:00"), {
+    ok: true,
+    value: ["09:00", "13:15", "17:30"],
+  });
+  assert.equal(parseScheduleTimes("25:00").ok, false);
+});
+
+test("business schedule is displayed in Russian", () => {
+  const text = formatBusinessSchedule({
+    workDays: [1, 3, 5],
+    slotTimes: ["09:00", "15:30"],
+  });
+
+  assert.match(text, /Пн, Ср, Пт/);
+  assert.match(text, /09:00, 15:30/);
 });
 
 test("help explains the first working scenario", () => {

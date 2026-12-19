@@ -6,6 +6,23 @@ export const REQUEST_STATUSES = Object.freeze([
   "cancelled",
 ]);
 
+export const DEFAULT_BUSINESS_SCHEDULE = Object.freeze({
+  workDays: Object.freeze([1, 2, 3, 4, 5, 6]),
+  slotTimes: Object.freeze(["10:00", "12:00", "14:00", "16:00"]),
+  horizonDays: 14,
+  slotLimit: 12,
+});
+
+const WEEKDAY_LABELS = Object.freeze({
+  1: "Пн",
+  2: "Вт",
+  3: "Ср",
+  4: "Чт",
+  5: "Пт",
+  6: "Сб",
+  7: "Вс",
+});
+
 export function normalizeText(value) {
   return String(value || "")
     .trim()
@@ -46,6 +63,10 @@ export function parseCommand(value) {
 
   if (name === "requests") {
     return { type: "admin_requests" };
+  }
+
+  if (name === "schedule") {
+    return { type: "business_schedule" };
   }
 
   return { type: "unknown", name };
@@ -192,8 +213,23 @@ export function formatVisitDateTime(value) {
 
 export function buildVisitSlots(
   now = new Date(),
-  { days = 7, hours = [10, 12, 14, 16], limit = 12 } = {}
+  options = {}
 ) {
+  const legacyTimes = Array.isArray(options.hours)
+    ? options.hours.map((hour) => `${String(hour).padStart(2, "0")}:00`)
+    : null;
+  const workDays = Array.isArray(options.workDays)
+    ? options.workDays
+    : DEFAULT_BUSINESS_SCHEDULE.workDays;
+  const slotTimes = Array.isArray(options.slotTimes)
+    ? options.slotTimes
+    : legacyTimes || DEFAULT_BUSINESS_SCHEDULE.slotTimes;
+  const days = Number(
+    options.horizonDays || options.days || DEFAULT_BUSINESS_SCHEDULE.horizonDays
+  );
+  const limit = Number(
+    options.slotLimit || options.limit || DEFAULT_BUSINESS_SCHEDULE.slotLimit
+  );
   const slots = [];
   const current = moscowDateParts(now);
   const firstDay = Date.UTC(current.year, current.month - 1, current.day);
@@ -202,12 +238,18 @@ export function buildVisitSlots(
   for (let dayOffset = 0; dayOffset < days; dayOffset += 1) {
     const day = new Date(firstDay + dayOffset * 86_400_000);
 
-    for (const hour of hours) {
+    const weekday = day.getUTCDay() || 7;
+    if (!workDays.includes(weekday)) continue;
+
+    for (const slotTime of slotTimes) {
+      const [hour, minute] = String(slotTime).split(":").map(Number);
+      if (!Number.isInteger(hour) || !Number.isInteger(minute)) continue;
       const timestamp = Date.UTC(
         day.getUTCFullYear(),
         day.getUTCMonth(),
         day.getUTCDate(),
-        hour
+        hour,
+        minute
       ) - MOSCOW_UTC_OFFSET_MINUTES * 60_000;
 
       if (timestamp <= minimumTime) continue;
@@ -230,6 +272,62 @@ export function buildVisitSlots(
   }
 
   return slots;
+}
+
+export function parseScheduleTimes(value) {
+  const tokens = String(value || "")
+    .trim()
+    .split(/[\s,;]+/)
+    .filter(Boolean);
+
+  if (tokens.length < 1 || tokens.length > 10) {
+    return {
+      ok: false,
+      message: "Укажите от 1 до 10 интервалов, например: 10:00 12:00 14:00 16:00",
+    };
+  }
+
+  const minutes = [];
+  for (const token of tokens) {
+    const match = token.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+    if (!match) {
+      return {
+        ok: false,
+        message: `Не удалось распознать «${token}». Используйте формат ЧЧ:ММ.`,
+      };
+    }
+    minutes.push(Number(match[1]) * 60 + Number(match[2]));
+  }
+
+  const unique = [...new Set(minutes)].sort((a, b) => a - b);
+  return {
+    ok: true,
+    value: unique.map(
+      (total) =>
+        `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(
+          total % 60
+        ).padStart(2, "0")}`
+    ),
+  };
+}
+
+export function formatBusinessSchedule(schedule = DEFAULT_BUSINESS_SCHEDULE) {
+  const workDays = Array.isArray(schedule.workDays)
+    ? schedule.workDays
+    : DEFAULT_BUSINESS_SCHEDULE.workDays;
+  const slotTimes = Array.isArray(schedule.slotTimes)
+    ? schedule.slotTimes
+    : DEFAULT_BUSINESS_SCHEDULE.slotTimes;
+
+  return [
+    "⚙️ Расписание автосервиса",
+    "",
+    `Рабочие дни: ${workDays.map((day) => WEEKDAY_LABELS[day]).join(", ")}`,
+    `Время приёма: ${slotTimes.join(", ")}`,
+    "Часовой пояс: Москва",
+    "",
+    "Нажмите на день, чтобы включить или выключить его.",
+  ].join("\n");
 }
 
 export function formatServiceList(services) {

@@ -1,6 +1,7 @@
 import {
   buildVisitSlots,
   buildHelpText,
+  formatBusinessSchedule,
   formatAdminRequest,
   formatActiveRequest,
   formatCustomerRequests,
@@ -10,6 +11,7 @@ import {
   formatServiceList,
   formatStatusNotification,
   parseCommand,
+  parseScheduleTimes,
   parseVisitDateTime,
   validateProblemText,
   validatePhone,
@@ -18,6 +20,7 @@ import { analyzeServiceProblem } from "./ai.js";
 import {
   clearConversationState,
   createServiceRequest,
+  getBusinessSchedule,
   getConversationState,
   listActiveRequests,
   listActiveServices,
@@ -25,6 +28,7 @@ import {
   listBookedAppointmentTimes,
   scheduleServiceRequest,
   setConversationState,
+  updateBusinessSchedule,
   updateCustomerPhone,
   updateServiceRequestStatus,
   upsertCustomer,
@@ -38,6 +42,7 @@ import {
 const defaultRepository = {
   clearConversationState,
   createServiceRequest,
+  getBusinessSchedule,
   getConversationState,
   listActiveRequests,
   listActiveServices,
@@ -45,6 +50,7 @@ const defaultRepository = {
   listBookedAppointmentTimes,
   scheduleServiceRequest,
   setConversationState,
+  updateBusinessSchedule,
   updateCustomerPhone,
   updateServiceRequestStatus,
   upsertCustomer,
@@ -59,6 +65,7 @@ const BUTTONS = Object.freeze({
   confirm: "✅ Отправить заявку",
   myRequests: "📋 Мои заявки",
   adminRequests: "📥 Активные заявки",
+  businessSchedule: "⚙️ Расписание",
 });
 
 function mainMenu(chatId, adminChatId) {
@@ -74,7 +81,10 @@ function mainMenu(chatId, adminChatId) {
     adminChatId &&
     String(chatId) === String(adminChatId)
   ) {
-    keyboard.push([{ text: BUTTONS.adminRequests }]);
+    keyboard.push([
+      { text: BUTTONS.adminRequests },
+      { text: BUTTONS.businessSchedule },
+    ]);
   }
 
   return {
@@ -127,6 +137,40 @@ const scheduleMenu = {
     input_field_placeholder: "18.12.2026 10:30",
   },
 };
+
+const scheduleTimesMenu = {
+  reply_markup: {
+    keyboard: [[{ text: BUTTONS.cancel }]],
+    resize_keyboard: true,
+    one_time_keyboard: true,
+    input_field_placeholder: "10:00 12:00 14:00 16:00",
+  },
+};
+
+function businessScheduleMenu(schedule) {
+  const activeDays = new Set(schedule.workDays);
+  const dayLabels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+  const dayButtons = dayLabels.map((label, index) => {
+    const day = index + 1;
+    return {
+      text: `${activeDays.has(day) ? "✅" : "▫️"} ${label}`,
+      callback_data: `business_schedule:day:${day}`,
+    };
+  });
+
+  return {
+    inline_keyboard: [
+      dayButtons.slice(0, 4),
+      dayButtons.slice(4),
+      [
+        {
+          text: "🕐 Изменить время приёма",
+          callback_data: "business_schedule:times",
+        },
+      ],
+    ],
+  };
+}
 
 function adminStatusMenu(requestId, status = "new") {
   const actions = {
@@ -208,12 +252,20 @@ export async function handleTelegramUpdate(
     const slotMatch = callbackData.match(
       /^request:(\d+):slot:(\d+)$/
     );
+    const businessDayMatch = callbackData.match(
+      /^business_schedule:day:([1-7])$/
+    );
+    const businessTimesMatch = callbackData.match(
+      /^business_schedule:times$/
+    );
 
     if (
       (!statusMatch &&
         !scheduleMatch &&
         !customScheduleMatch &&
-        !slotMatch) ||
+        !slotMatch &&
+        !businessDayMatch &&
+        !businessTimesMatch) ||
       !env.ADMIN_CHAT_ID ||
       String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
     ) {
@@ -225,6 +277,72 @@ export async function handleTelegramUpdate(
       return { handled: true, action: "admin_action_denied" };
     }
 
+    if (businessDayMatch) {
+      const day = Number(businessDayMatch[1]);
+      const schedule = await repository.getBusinessSchedule(env.DB);
+      const isActive = schedule.workDays.includes(day);
+
+      if (isActive && schedule.workDays.length === 1) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Нельзя выключить последний рабочий день"
+        );
+        return { handled: true, action: "business_schedule_day_rejected" };
+      }
+
+      const workDays = isActive
+        ? schedule.workDays.filter((value) => value !== day)
+        : [...schedule.workDays, day].sort((a, b) => a - b);
+      const updated = await repository.updateBusinessSchedule(env.DB, {
+        ...schedule,
+        workDays,
+      });
+
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        isActive ? "День выключен" : "День включён"
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatBusinessSchedule(updated),
+        { reply_markup: businessScheduleMenu(updated) }
+      );
+      return {
+        handled: true,
+        action: "business_schedule_day_updated",
+        workDays: updated.workDays,
+      };
+    }
+
+    if (businessTimesMatch) {
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id || callbackChatId,
+        "awaiting_business_schedule_times",
+        {},
+        15
+      );
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        "Введите время приёма"
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          "🕐 Введите время начала каждого приёма.",
+          "Разделяйте интервалы пробелами.",
+          "Например: 09:00 11:00 13:00 15:00 17:00",
+        ].join("\n"),
+        scheduleTimesMenu
+      );
+      return { handled: true, action: "business_schedule_times_started" };
+    }
+
     if (scheduleMatch) {
       const requestId = Number(scheduleMatch[1]);
       const currentTime = now();
@@ -234,7 +352,8 @@ export async function handleTelegramUpdate(
           currentTime.toISOString()
         )
       );
-      const slots = buildVisitSlots(currentTime).filter(
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const slots = buildVisitSlots(currentTime, businessSchedule).filter(
         (slot) => !bookedTimes.has(slot.value)
       );
 
@@ -570,6 +689,30 @@ export async function handleTelegramUpdate(
     return { handled: true, action: "admin_requests" };
   }
 
+  if (
+    command.type === "business_schedule" ||
+    text === BUTTONS.businessSchedule
+  ) {
+    if (String(chatId) !== String(env.ADMIN_CHAT_ID || "")) {
+      await send(
+        telegramApi,
+        chatId,
+        "Команда доступна только администратору.",
+        userMenu
+      );
+      return { handled: true, action: "business_schedule_denied" };
+    }
+
+    const schedule = await repository.getBusinessSchedule(env.DB);
+    await send(
+      telegramApi,
+      chatId,
+      formatBusinessSchedule(schedule),
+      { reply_markup: businessScheduleMenu(schedule) }
+    );
+    return { handled: true, action: "business_schedule" };
+  }
+
   if (text === BUTTONS.cancel) {
     const currentState = await repository.getConversationState(
       env.DB,
@@ -584,7 +727,9 @@ export async function handleTelegramUpdate(
       chatId,
       currentState?.step === "awaiting_schedule_datetime"
         ? "Назначение визита отменено."
-        : "Создание заявки отменено.",
+        : currentState?.step === "awaiting_business_schedule_times"
+          ? "Изменение расписания отменено."
+          : "Создание заявки отменено.",
       userMenu
     );
     return { handled: true, action: "request_cancelled" };
@@ -598,6 +743,41 @@ export async function handleTelegramUpdate(
       env.DB,
       message.from.id
     );
+
+    if (scheduleState?.step === "awaiting_business_schedule_times") {
+      const validation = parseScheduleTimes(command.text);
+
+      if (!validation.ok) {
+        await send(
+          telegramApi,
+          chatId,
+          validation.message,
+          scheduleTimesMenu
+        );
+        return {
+          handled: true,
+          action: "business_schedule_times_invalid",
+        };
+      }
+
+      const schedule = await repository.getBusinessSchedule(env.DB);
+      const updated = await repository.updateBusinessSchedule(env.DB, {
+        ...schedule,
+        slotTimes: validation.value,
+      });
+      await repository.clearConversationState(env.DB, message.from.id);
+      await send(
+        telegramApi,
+        chatId,
+        `✅ Время приёма обновлено.\n\n${formatBusinessSchedule(updated)}`,
+        userMenu
+      );
+      return {
+        handled: true,
+        action: "business_schedule_times_updated",
+        slotTimes: updated.slotTimes,
+      };
+    }
 
     if (scheduleState?.step === "awaiting_schedule_datetime") {
       const validation = parseVisitDateTime(command.text, now());

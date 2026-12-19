@@ -231,6 +231,65 @@ export async function listBookedAppointmentTimes(db, fromAt) {
   return (result.results || []).map((row) => row.scheduled_at);
 }
 
+const DEFAULT_SCHEDULE = Object.freeze({
+  workDays: [1, 2, 3, 4, 5, 6],
+  slotTimes: ["10:00", "12:00", "14:00", "16:00"],
+  horizonDays: 14,
+  slotLimit: 12,
+});
+
+function parseJsonArray(value, fallback) {
+  try {
+    const parsed = JSON.parse(value || "[]");
+    return Array.isArray(parsed) && parsed.length ? parsed : [...fallback];
+  } catch {
+    return [...fallback];
+  }
+}
+
+export async function getBusinessSchedule(db) {
+  const row = await db
+    .prepare(
+      `SELECT work_days_json, slot_times_json, horizon_days, slot_limit
+       FROM business_schedule
+       WHERE id = 1`
+    )
+    .first();
+
+  if (!row) return { ...DEFAULT_SCHEDULE };
+
+  return {
+    workDays: parseJsonArray(
+      row.work_days_json,
+      DEFAULT_SCHEDULE.workDays
+    ).map(Number),
+    slotTimes: parseJsonArray(
+      row.slot_times_json,
+      DEFAULT_SCHEDULE.slotTimes
+    ).map(String),
+    horizonDays: Number(row.horizon_days) || DEFAULT_SCHEDULE.horizonDays,
+    slotLimit: Number(row.slot_limit) || DEFAULT_SCHEDULE.slotLimit,
+  };
+}
+
+export async function updateBusinessSchedule(
+  db,
+  { workDays, slotTimes }
+) {
+  await db
+    .prepare(
+      `UPDATE business_schedule
+       SET work_days_json = ?,
+           slot_times_json = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = 1`
+    )
+    .bind(JSON.stringify(workDays), JSON.stringify(slotTimes))
+    .run();
+
+  return getBusinessSchedule(db);
+}
+
 export async function getConversationState(
   db,
   telegramUserId
