@@ -769,8 +769,14 @@ export async function handleTelegramUpdate(
       await send(
         telegramApi,
         chatId,
-        `✅ Время приёма обновлено.\n\n${formatBusinessSchedule(updated)}`,
+        "✅ Время приёма обновлено.",
         userMenu
+      );
+      await send(
+        telegramApi,
+        chatId,
+        formatBusinessSchedule(updated),
+        { reply_markup: businessScheduleMenu(updated) }
       );
       return {
         handled: true,
