@@ -184,7 +184,11 @@ export async function scheduleServiceRequest(
   const result = await db
     .prepare(
       `UPDATE service_requests
-       SET scheduled_at = ?, updated_at = CURRENT_TIMESTAMP
+       SET scheduled_at = ?,
+           customer_confirmed_at = NULL,
+           reminder_24h_sent_at = NULL,
+           reminder_2h_sent_at = NULL,
+           updated_at = CURRENT_TIMESTAMP
        WHERE id = ?
          AND status = 'accepted'
          AND NOT EXISTS (
@@ -215,6 +219,117 @@ export async function scheduleServiceRequest(
     .first();
 }
 
+export async function getCustomerScheduledRequest(
+  db,
+  requestId,
+  telegramUserId
+) {
+  return db
+    .prepare(
+      `SELECT r.id, r.scheduled_at, r.customer_confirmed_at
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE r.id = ?
+         AND c.telegram_user_id = ?
+         AND r.status = 'accepted'
+         AND r.scheduled_at IS NOT NULL`
+    )
+    .bind(requestId, String(telegramUserId))
+    .first();
+}
+
+export async function confirmCustomerAppointment(
+  db,
+  requestId,
+  telegramUserId
+) {
+  const result = await db
+    .prepare(
+      `UPDATE service_requests
+       SET customer_confirmed_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND status = 'accepted'
+         AND scheduled_at IS NOT NULL
+         AND customer_confirmed_at IS NULL
+         AND EXISTS (
+           SELECT 1
+           FROM customers c
+           WHERE c.id = service_requests.customer_id
+             AND c.telegram_user_id = ?
+         )`
+    )
+    .bind(requestId, String(telegramUserId))
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+
+  return db
+    .prepare(
+      `SELECT r.id, r.scheduled_at, c.first_name
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
+}
+
+export async function rescheduleCustomerAppointment(
+  db,
+  requestId,
+  telegramUserId,
+  scheduledAt
+) {
+  const current = await getCustomerScheduledRequest(
+    db,
+    requestId,
+    telegramUserId
+  );
+  if (!current) return null;
+
+  const result = await db
+    .prepare(
+      `UPDATE service_requests
+       SET scheduled_at = ?,
+           customer_confirmed_at = NULL,
+           reminder_24h_sent_at = NULL,
+           reminder_2h_sent_at = NULL,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND status = 'accepted'
+         AND EXISTS (
+           SELECT 1
+           FROM customers c
+           WHERE c.id = service_requests.customer_id
+             AND c.telegram_user_id = ?
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM service_requests occupied
+           WHERE occupied.scheduled_at = ?
+             AND occupied.status IN ('accepted', 'in_progress')
+             AND occupied.id <> ?
+         )`
+    )
+    .bind(
+      scheduledAt,
+      requestId,
+      String(telegramUserId),
+      scheduledAt,
+      requestId
+    )
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+
+  return {
+    id: requestId,
+    previous_scheduled_at: current.scheduled_at,
+    scheduled_at: scheduledAt,
+  };
+}
+
 export async function listBookedAppointmentTimes(db, fromAt) {
   const result = await db
     .prepare(
@@ -243,6 +358,7 @@ export async function listDueAppointmentReminders(db, now = new Date()) {
       `SELECT
          r.id,
          r.scheduled_at,
+         r.customer_confirmed_at,
          c.telegram_user_id AS customer_telegram_user_id,
          CASE
            WHEN r.scheduled_at <= ? AND r.reminder_2h_sent_at IS NULL

@@ -49,6 +49,15 @@ function createDependencies() {
     async scheduleServiceRequest() {
       return null;
     },
+    async getCustomerScheduledRequest() {
+      return null;
+    },
+    async confirmCustomerAppointment() {
+      return null;
+    },
+    async rescheduleCustomerAppointment() {
+      return null;
+    },
     async updateServiceRequestStatus() {
       return null;
     },
@@ -709,6 +718,154 @@ test("non-admin callback is denied", async () => {
   );
 
   assert.equal(result.action, "admin_action_denied");
+});
+
+test("customer can confirm a scheduled visit", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.confirmCustomerAppointment = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-21T07:00:00.000Z",
+    first_name: "Иван",
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-confirm-visit",
+        data: "appointment:42:confirm",
+        from: { id: 200 },
+        message: { message_id: 71, chat: { id: 200 } },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.deepEqual(result, {
+    handled: true,
+    action: "appointment_confirmed",
+    requestId: 42,
+  });
+  assert.equal(dependencies.messages.length, 4);
+  assert.match(dependencies.messages[2].text, /подтвердили визит/);
+  assert.equal(dependencies.messages[3].chatId, "999");
+  assert.match(dependencies.messages[3].text, /Клиент подтвердил/);
+  assert.equal(
+    dependencies.messages[1].replyMarkup.inline_keyboard[0][0].text,
+    "🔄 Перенести визит"
+  );
+});
+
+test("customer sees only free slots when rescheduling", async () => {
+  const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-18T06:00:00.000Z");
+  dependencies.repository.getCustomerScheduledRequest = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-18T07:00:00.000Z",
+  });
+  dependencies.repository.listBookedAppointmentTimes = async () => [
+    "2026-12-18T09:00:00.000Z",
+  ];
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-reschedule-visit",
+        data: "appointment:42:reschedule",
+        from: { id: 200 },
+        message: { message_id: 72, chat: { id: 200 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_reschedule_slots_shown");
+  const keyboard =
+    dependencies.messages[1].options.reply_markup.inline_keyboard.flat();
+  assert.equal(
+    keyboard.some((button) =>
+      button.callback_data.startsWith("appointment:42:slot:")
+    ),
+    true
+  );
+  assert.equal(
+    keyboard.some(
+      (button) =>
+        button.callback_data === "appointment:42:slot:29959740"
+    ),
+    false
+  );
+});
+
+test("customer can move a visit to a free slot", async () => {
+  const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-19T10:00:00.000Z");
+  const epochMinutes = Math.floor(
+    new Date("2026-12-22T08:00:00.000Z").getTime() / 60_000
+  );
+  dependencies.repository.rescheduleCustomerAppointment = async (
+    db,
+    requestId,
+    telegramUserId,
+    scheduledAt
+  ) => ({
+    id: requestId,
+    previous_scheduled_at: "2026-12-21T07:00:00.000Z",
+    scheduled_at: scheduledAt,
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-new-slot",
+        data: `appointment:42:slot:${epochMinutes}`,
+        from: { id: 200 },
+        message: { message_id: 73, chat: { id: 200 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.deepEqual(result, {
+    handled: true,
+    action: "appointment_rescheduled",
+    requestId: 42,
+    scheduledAt: "2026-12-22T08:00:00.000Z",
+  });
+  assert.match(dependencies.messages[2].text, /Визит перенесён/);
+  assert.equal(
+    dependencies.messages[2].options.reply_markup.inline_keyboard[0][0].text,
+    "✅ Подтвердить визит"
+  );
+  assert.equal(dependencies.messages[3].chatId, "999");
+  assert.match(dependencies.messages[3].text, /Клиент перенёс визит/);
+});
+
+test("customer appointment action is rejected when ownership does not match", async () => {
+  const dependencies = createDependencies();
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-foreign-visit",
+        data: "appointment:42:confirm",
+        from: { id: 201 },
+        message: { message_id: 74, chat: { id: 201 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "appointment_confirmation_rejected");
+  assert.equal(dependencies.messages.length, 1);
+  assert.match(dependencies.messages[0].text, /запись изменилась/);
 });
 
 test("request button starts a guided request", async () => {

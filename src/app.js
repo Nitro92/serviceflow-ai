@@ -1,5 +1,6 @@
 import {
   buildVisitSlots,
+  appointmentActionMenu,
   buildHelpText,
   formatBusinessSchedule,
   formatAdminRequest,
@@ -10,6 +11,7 @@ import {
   formatScheduleNotification,
   formatServiceList,
   formatStatusNotification,
+  formatVisitDateTime,
   parseCommand,
   parseScheduleTimes,
   parseVisitDateTime,
@@ -19,14 +21,17 @@ import {
 import { analyzeServiceProblem } from "./ai.js";
 import {
   clearConversationState,
+  confirmCustomerAppointment,
   createServiceRequest,
   getBusinessSchedule,
   getConversationState,
+  getCustomerScheduledRequest,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
   listBookedAppointmentTimes,
   scheduleServiceRequest,
+  rescheduleCustomerAppointment,
   setConversationState,
   updateBusinessSchedule,
   updateCustomerPhone,
@@ -41,14 +46,17 @@ import {
 
 const defaultRepository = {
   clearConversationState,
+  confirmCustomerAppointment,
   createServiceRequest,
   getBusinessSchedule,
   getConversationState,
+  getCustomerScheduledRequest,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
   listBookedAppointmentTimes,
   scheduleServiceRequest,
+  rescheduleCustomerAppointment,
   setConversationState,
   updateBusinessSchedule,
   updateCustomerPhone,
@@ -216,6 +224,21 @@ function appointmentSlotMenu(requestId, slots) {
   return { inline_keyboard: rows };
 }
 
+function customerRescheduleSlotMenu(requestId, slots) {
+  const rows = [];
+  for (let index = 0; index < slots.length; index += 2) {
+    rows.push(
+      slots.slice(index, index + 2).map((slot) => ({
+        text: slot.label,
+        callback_data: `appointment:${requestId}:slot:${Math.floor(
+          new Date(slot.value).getTime() / 60_000
+        )}`,
+      }))
+    );
+  }
+  return { inline_keyboard: rows };
+}
+
 export async function handleTelegramUpdate(
   update,
   env,
@@ -258,6 +281,200 @@ export async function handleTelegramUpdate(
     const businessTimesMatch = callbackData.match(
       /^business_schedule:times$/
     );
+    const appointmentConfirmMatch = callbackData.match(
+      /^appointment:(\d+):confirm$/
+    );
+    const appointmentRescheduleMatch = callbackData.match(
+      /^appointment:(\d+):reschedule$/
+    );
+    const appointmentSlotMatch = callbackData.match(
+      /^appointment:(\d+):slot:(\d+)$/
+    );
+
+    if (appointmentConfirmMatch) {
+      const requestId = Number(appointmentConfirmMatch[1]);
+      const serviceRequest =
+        await repository.confirmCustomerAppointment(
+          env.DB,
+          requestId,
+          callback.from?.id
+        );
+
+      if (!serviceRequest) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Визит уже подтверждён или запись изменилась"
+        );
+        return { handled: true, action: "appointment_confirmation_rejected" };
+      }
+
+      await answerCallback(telegramApi, callback.id, "Визит подтверждён");
+      await editReplyMarkup(
+        telegramApi,
+        callbackChatId,
+        callback.message.message_id,
+        appointmentActionMenu(requestId, true)
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        `✅ Вы подтвердили визит по заявке #${requestId}.`
+      );
+      if (env.ADMIN_CHAT_ID) {
+        await send(
+          telegramApi,
+          env.ADMIN_CHAT_ID,
+          [
+            `✅ Клиент подтвердил визит по заявке #${requestId}`,
+            `Клиент: ${serviceRequest.first_name || "не указан"}`,
+          ].join("\n")
+        );
+      }
+
+      return { handled: true, action: "appointment_confirmed", requestId };
+    }
+
+    if (appointmentRescheduleMatch) {
+      const requestId = Number(appointmentRescheduleMatch[1]);
+      const serviceRequest =
+        await repository.getCustomerScheduledRequest(
+          env.DB,
+          requestId,
+          callback.from?.id
+        );
+
+      if (!serviceRequest) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Запись недоступна для переноса"
+        );
+        return { handled: true, action: "appointment_reschedule_rejected" };
+      }
+
+      const currentTime = now();
+      const bookedTimes = new Set(
+        await repository.listBookedAppointmentTimes(
+          env.DB,
+          currentTime.toISOString()
+        )
+      );
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const slots = buildVisitSlots(currentTime, businessSchedule).filter(
+        (slot) =>
+          slot.value !== serviceRequest.scheduled_at &&
+          !bookedTimes.has(slot.value)
+      );
+
+      if (!slots.length) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Свободных интервалов пока нет"
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          "На ближайшие дни свободных интервалов нет. Свяжитесь с администратором."
+        );
+        return {
+          handled: true,
+          action: "appointment_reschedule_slots_empty",
+          requestId,
+        };
+      }
+
+      await answerCallback(telegramApi, callback.id, "Выберите новое время");
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `🔄 Перенос визита по заявке #${requestId}`,
+          "Выберите свободное время по Москве.",
+        ].join("\n"),
+        { reply_markup: customerRescheduleSlotMenu(requestId, slots) }
+      );
+
+      return {
+        handled: true,
+        action: "appointment_reschedule_slots_shown",
+        requestId,
+        slots: slots.length,
+      };
+    }
+
+    if (appointmentSlotMatch) {
+      const requestId = Number(appointmentSlotMatch[1]);
+      const scheduledAt = new Date(
+        Number(appointmentSlotMatch[2]) * 60_000
+      ).toISOString();
+
+      if (new Date(scheduledAt) <= now()) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Это время уже прошло"
+        );
+        return { handled: true, action: "appointment_reschedule_slot_expired" };
+      }
+      const serviceRequest =
+        await repository.rescheduleCustomerAppointment(
+          env.DB,
+          requestId,
+          callback.from?.id,
+          scheduledAt
+        );
+
+      if (!serviceRequest) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Время уже занято или запись изменилась"
+        );
+        return { handled: true, action: "appointment_reschedule_slot_rejected" };
+      }
+
+      await answerCallback(telegramApi, callback.id, "Визит перенесён");
+      await editReplyMarkup(
+        telegramApi,
+        callbackChatId,
+        callback.message.message_id,
+        { inline_keyboard: [] }
+      );
+      const notification = formatScheduleNotification(
+        requestId,
+        serviceRequest.scheduled_at
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        `✅ Визит перенесён.\n${notification}`,
+        { reply_markup: appointmentActionMenu(requestId) }
+      );
+      if (env.ADMIN_CHAT_ID) {
+        await send(
+          telegramApi,
+          env.ADMIN_CHAT_ID,
+          [
+            `🔄 Клиент перенёс визит по заявке #${requestId}`,
+            `Было: ${formatVisitDateTime(
+              serviceRequest.previous_scheduled_at
+            )} (МСК)`,
+            `Стало: ${formatVisitDateTime(
+              serviceRequest.scheduled_at
+            )} (МСК)`,
+          ].join("\n")
+        );
+      }
+
+      return {
+        handled: true,
+        action: "appointment_rescheduled",
+        requestId,
+        scheduledAt: serviceRequest.scheduled_at,
+      };
+    }
 
     if (
       (!statusMatch &&
@@ -457,10 +674,7 @@ export async function handleTelegramUpdate(
         telegramApi,
         serviceRequest.customer_telegram_user_id,
         notification,
-        mainMenu(
-          serviceRequest.customer_telegram_user_id,
-          env.ADMIN_CHAT_ID
-        )
+        { reply_markup: appointmentActionMenu(requestId) }
       );
 
       return {
@@ -837,10 +1051,7 @@ export async function handleTelegramUpdate(
         telegramApi,
         serviceRequest.customer_telegram_user_id,
         notification,
-        mainMenu(
-          serviceRequest.customer_telegram_user_id,
-          env.ADMIN_CHAT_ID
-        )
+        { reply_markup: appointmentActionMenu(requestId) }
       );
 
       return {
