@@ -23,6 +23,17 @@ function createDependencies() {
     async listBookedAppointmentTimes() {
       return [];
     },
+    async getBusinessSchedule() {
+      return {
+        workDays: [1, 2, 3, 4, 5, 6],
+        slotTimes: ["10:00", "12:00", "14:00", "16:00"],
+        horizonDays: 14,
+        slotLimit: 12,
+      };
+    },
+    async updateBusinessSchedule(db, schedule) {
+      return schedule;
+    },
     async upsertCustomer() {
       return { id: 7 };
     },
@@ -399,6 +410,90 @@ test("admin sees free appointment slots", async () => {
     keyboard.at(-1)[0].text,
     "✍️ Другая дата и время"
   );
+});
+
+test("admin can open business schedule", async () => {
+  const dependencies = createDependencies();
+  const update = createUpdate("⚙️ Расписание");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "business_schedule");
+  assert.match(dependencies.messages[0].text, /Пн, Вт, Ср, Чт, Пт, Сб/);
+  const keyboard =
+    dependencies.messages[0].options.reply_markup.inline_keyboard;
+  assert.equal(keyboard[1][2].text, "▫️ Вс");
+  assert.equal(keyboard[2][0].text, "🕐 Изменить время приёма");
+});
+
+test("admin can toggle a working day", async () => {
+  const dependencies = createDependencies();
+  let savedSchedule;
+  dependencies.repository.updateBusinessSchedule = async (db, schedule) => {
+    savedSchedule = schedule;
+    return schedule;
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-schedule-day",
+        data: "business_schedule:day:7",
+        from: { id: 999 },
+        message: { message_id: 70, chat: { id: 999 } },
+      },
+    },
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "business_schedule_day_updated");
+  assert.deepEqual(savedSchedule.workDays, [1, 2, 3, 4, 5, 6, 7]);
+  assert.match(dependencies.messages[1].text, /Вс/);
+});
+
+test("admin can update appointment times", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_business_schedule_times",
+    payload: {},
+  });
+  let savedSchedule;
+  dependencies.repository.updateBusinessSchedule = async (db, schedule) => {
+    savedSchedule = schedule;
+    return schedule;
+  };
+  const update = createUpdate("09:30 13:00 17:30");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    {
+      DB: {},
+      TELEGRAM_BOT_TOKEN: "test",
+      ADMIN_CHAT_ID: "999",
+    },
+    dependencies
+  );
+
+  assert.equal(result.action, "business_schedule_times_updated");
+  assert.deepEqual(savedSchedule.slotTimes, ["09:30", "13:00", "17:30"]);
+  assert.match(dependencies.messages[0].text, /09:30, 13:00, 17:30/);
 });
 
 test("admin can switch to custom appointment time", async () => {
