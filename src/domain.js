@@ -460,6 +460,24 @@ export function formatScheduleNotification(requestId, scheduledAt) {
   ].join("\n");
 }
 
+export function formatAppointmentReminder(
+  requestId,
+  scheduledAt,
+  reminderType
+) {
+  const heading =
+    reminderType === "2h"
+      ? "⏰ Скоро визит в автосервис"
+      : "🔔 Напоминание о визите в автосервис";
+
+  return [
+    heading,
+    `Заявка: #${requestId}`,
+    `Дата и время: ${formatVisitDateTime(scheduledAt)} (МСК)`,
+    "Если не сможете приехать, заранее свяжитесь с администратором.",
+  ].join("\n");
+}
+
 function statusLabel(status) {
   return {
     new: "🟦 Новая",

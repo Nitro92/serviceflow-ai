@@ -231,6 +231,98 @@ export async function listBookedAppointmentTimes(db, fromAt) {
   return (result.results || []).map((row) => row.scheduled_at);
 }
 
+export async function listDueAppointmentReminders(db, now = new Date()) {
+  const nowIso = now.toISOString();
+  const twoHoursIso = new Date(now.getTime() + 2 * 60 * 60_000).toISOString();
+  const twentyFourHoursIso = new Date(
+    now.getTime() + 24 * 60 * 60_000
+  ).toISOString();
+
+  const result = await db
+    .prepare(
+      `SELECT
+         r.id,
+         r.scheduled_at,
+         c.telegram_user_id AS customer_telegram_user_id,
+         CASE
+           WHEN r.scheduled_at <= ? AND r.reminder_2h_sent_at IS NULL
+             THEN '2h'
+           WHEN r.scheduled_at > ?
+             AND r.scheduled_at <= ?
+             AND r.reminder_24h_sent_at IS NULL
+             THEN '24h'
+         END AS reminder_type
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       WHERE r.status = 'accepted'
+         AND r.scheduled_at > ?
+         AND (
+           (r.scheduled_at <= ? AND r.reminder_2h_sent_at IS NULL)
+           OR
+           (r.scheduled_at > ?
+             AND r.scheduled_at <= ?
+             AND r.reminder_24h_sent_at IS NULL)
+         )
+       ORDER BY r.scheduled_at`
+    )
+    .bind(
+      twoHoursIso,
+      twoHoursIso,
+      twentyFourHoursIso,
+      nowIso,
+      twoHoursIso,
+      twoHoursIso,
+      twentyFourHoursIso
+    )
+    .all();
+
+  return (result.results || []).filter((row) => row.reminder_type);
+}
+
+function reminderColumn(reminderType) {
+  if (reminderType === "24h") return "reminder_24h_sent_at";
+  if (reminderType === "2h") return "reminder_2h_sent_at";
+  throw new Error("Unknown appointment reminder type");
+}
+
+export async function claimAppointmentReminder(
+  db,
+  requestId,
+  reminderType,
+  claimedAt
+) {
+  const column = reminderColumn(reminderType);
+  const result = await db
+    .prepare(
+      `UPDATE service_requests
+       SET ${column} = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND status = 'accepted'
+         AND ${column} IS NULL`
+    )
+    .bind(claimedAt, requestId)
+    .run();
+
+  return Number(result.meta?.changes || 0) === 1;
+}
+
+export async function releaseAppointmentReminder(
+  db,
+  requestId,
+  reminderType,
+  claimedAt
+) {
+  const column = reminderColumn(reminderType);
+  await db
+    .prepare(
+      `UPDATE service_requests
+       SET ${column} = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND ${column} = ?`
+    )
+    .bind(requestId, claimedAt)
+    .run();
+}
+
 const DEFAULT_SCHEDULE = Object.freeze({
   workDays: [1, 2, 3, 4, 5, 6],
   slotTimes: ["10:00", "12:00", "14:00", "16:00"],
