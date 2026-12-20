@@ -9,10 +9,19 @@ function createDependencies() {
     async listActiveServices() {
       return [
         {
+          id: 1,
           name: "Диагностика",
           price_from: 2500,
+          duration_minutes: 60,
         },
       ];
+    },
+    async getActiveService() {
+      return {
+        id: 1,
+        name: "Диагностика",
+        duration_minutes: 60,
+      };
     },
     async listCustomerRequests() {
       return [];
@@ -23,6 +32,12 @@ function createDependencies() {
     async listBookedAppointmentTimes() {
       return [];
     },
+    async listBookedAppointments() {
+      return [];
+    },
+    async getRequestSchedulingDetails() {
+      return { id: 42, scheduled_duration_minutes: 60 };
+    },
     async getBusinessSchedule() {
       return {
         workDays: [1, 2, 3, 4, 5, 6],
@@ -30,6 +45,7 @@ function createDependencies() {
         horizonDays: 14,
         slotLimit: 12,
         changeNoticeHours: 2,
+        postCount: 2,
       };
     },
     async updateBusinessSchedule(db, schedule) {
@@ -229,10 +245,18 @@ test("short request is rejected without database write", async () => {
 
 test("valid request is saved and admin is notified", async () => {
   const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_confirmation",
+    payload: {
+      problemText: "Hyundai Equus тянет вправо",
+      phone: "+79991234567",
+      serviceId: 1,
+      serviceName: "Диагностика",
+      durationMinutes: 60,
+    },
+  });
   const result = await handleTelegramUpdate(
-    createUpdate(
-      "/request Hyundai Equus тянет вправо"
-    ),
+    createUpdate("✅ Отправить заявку"),
     {
       DB: {},
       TELEGRAM_BOT_TOKEN: "test",
@@ -263,6 +287,16 @@ test("valid request is saved and admin is notified", async () => {
 test("AI analysis is added to the admin request", async () => {
   const dependencies = createDependencies();
   let analyzedProblem;
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_confirmation",
+    payload: {
+      problemText: "Появился стук в передней подвеске",
+      phone: "+79991234567",
+      serviceId: 1,
+      serviceName: "Диагностика",
+      durationMinutes: 60,
+    },
+  });
   dependencies.analyzeServiceProblem = async ({ problemText }) => {
     analyzedProblem = problemText;
     return {
@@ -274,7 +308,7 @@ test("AI analysis is added to the admin request", async () => {
   };
 
   const result = await handleTelegramUpdate(
-    createUpdate("/request Появился стук в передней подвеске"),
+    createUpdate("✅ Отправить заявку"),
     {
       DB: {},
       TELEGRAM_BOT_TOKEN: "test",
@@ -296,6 +330,16 @@ test("AI analysis is added to the admin request", async () => {
 
 test("request still works when AI analysis fails", async () => {
   const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_confirmation",
+    payload: {
+      problemText: "Появился стук в передней подвеске",
+      phone: "+79991234567",
+      serviceId: 1,
+      serviceName: "Диагностика",
+      durationMinutes: 60,
+    },
+  });
   dependencies.analyzeServiceProblem = async () => {
     throw new Error("temporary failure");
   };
@@ -304,7 +348,7 @@ test("request still works when AI analysis fails", async () => {
   console.warn = () => {};
   try {
     const result = await handleTelegramUpdate(
-      createUpdate("/request Появился стук в передней подвеске"),
+      createUpdate("✅ Отправить заявку"),
       {
         DB: {},
         TELEGRAM_BOT_TOKEN: "test",
@@ -372,8 +416,19 @@ test("admin can accept a new request", async () => {
 test("admin sees free appointment slots", async () => {
   const dependencies = createDependencies();
   dependencies.now = () => new Date("2026-12-18T06:00:00.000Z");
-  dependencies.repository.listBookedAppointmentTimes = async () => [
-    "2026-12-18T09:00:00.000Z",
+  dependencies.repository.listBookedAppointments = async () => [
+    {
+      id: 90,
+      scheduled_at: "2026-12-18T09:00:00.000Z",
+      scheduled_end_at: "2026-12-18T10:00:00.000Z",
+      service_post: 1,
+    },
+    {
+      id: 91,
+      scheduled_at: "2026-12-18T09:00:00.000Z",
+      scheduled_end_at: "2026-12-18T10:00:00.000Z",
+      service_post: 2,
+    },
   ];
 
   const result = await handleTelegramUpdate(
@@ -448,6 +503,7 @@ test("admin can open business schedule", async () => {
   assert.equal(keyboard[1][2].text, "▫️ Вс");
   assert.equal(keyboard[2][0].text, "🕐 Изменить время приёма");
   assert.equal(keyboard[3][0].text, "⏳ Изменение записи: 2 ч");
+  assert.equal(keyboard[4][0].text, "🚘 Сервисных постов: 2");
 });
 
 test("admin can update appointment change notice", async () => {
@@ -474,6 +530,32 @@ test("admin can update appointment change notice", async () => {
   assert.equal(result.action, "business_change_notice_updated");
   assert.equal(savedSchedule.changeNoticeHours, 4);
   assert.match(dependencies.messages[1].text, /не позднее чем за 4 ч/);
+});
+
+test("admin can update service post count", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_business_post_count",
+    payload: {},
+  });
+  let savedSchedule;
+  dependencies.repository.updateBusinessSchedule = async (db, schedule) => {
+    savedSchedule = schedule;
+    return schedule;
+  };
+  const update = createUpdate("3");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "business_post_count_updated");
+  assert.equal(savedSchedule.postCount, 3);
+  assert.match(dependencies.messages[1].text, /Сервисных постов: 3/);
 });
 
 test("admin can toggle a working day", async () => {
@@ -797,9 +879,21 @@ test("customer sees only free slots when rescheduling", async () => {
   dependencies.repository.getCustomerScheduledRequest = async () => ({
     id: 42,
     scheduled_at: "2026-12-18T10:00:00.000Z",
+    scheduled_duration_minutes: 60,
   });
-  dependencies.repository.listBookedAppointmentTimes = async () => [
-    "2026-12-18T09:00:00.000Z",
+  dependencies.repository.listBookedAppointments = async () => [
+    {
+      id: 90,
+      scheduled_at: "2026-12-18T09:00:00.000Z",
+      scheduled_end_at: "2026-12-18T10:00:00.000Z",
+      service_post: 1,
+    },
+    {
+      id: 91,
+      scheduled_at: "2026-12-18T09:00:00.000Z",
+      scheduled_end_at: "2026-12-18T10:00:00.000Z",
+      service_post: 2,
+    },
   ];
 
   const result = await handleTelegramUpdate(
@@ -1111,12 +1205,58 @@ test("request button starts a guided request", async () => {
     dependencies
   );
 
-  assert.equal(result.action, "request_started");
+  assert.equal(result.action, "request_service_selection");
+  assert.deepEqual(savedState, {
+    telegramUserId: 200,
+    step: "awaiting_request_service",
+  });
+  assert.match(dependencies.messages[0].text, /Выберите услугу/);
+  assert.equal(
+    dependencies.messages[0].options.reply_markup.inline_keyboard[0][0]
+      .callback_data,
+    "new_request:service:1"
+  );
+});
+
+test("selected service is saved before problem description", async () => {
+  const dependencies = createDependencies();
+  let savedState;
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_request_service",
+  });
+  dependencies.repository.setConversationState = async (
+    db,
+    telegramUserId,
+    step,
+    payload
+  ) => {
+    savedState = { telegramUserId, step, payload };
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-service",
+        data: "new_request:service:1",
+        from: { id: 200 },
+        message: { message_id: 80, chat: { id: 100 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_service_saved");
   assert.deepEqual(savedState, {
     telegramUserId: 200,
     step: "awaiting_problem",
+    payload: {
+      serviceId: 1,
+      serviceName: "Диагностика",
+      durationMinutes: 60,
+    },
   });
-  assert.match(dependencies.messages[0].text, /Опишите проблему/);
+  assert.match(dependencies.messages.at(-1).text, /Опишите проблему/);
 });
 
 test("ordinary text advances a guided request to phone", async () => {
