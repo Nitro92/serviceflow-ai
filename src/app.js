@@ -1,5 +1,6 @@
 import {
   buildVisitSlots,
+  filterAvailableVisitSlots,
   appointmentActionMenu,
   canCustomerChangeAppointment,
   buildHelpText,
@@ -25,13 +26,15 @@ import {
   cancelCustomerAppointment,
   confirmCustomerAppointment,
   createServiceRequest,
+  getActiveService,
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
+  getRequestSchedulingDetails,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
-  listBookedAppointmentTimes,
+  listBookedAppointments,
   scheduleServiceRequest,
   rescheduleCustomerAppointment,
   setConversationState,
@@ -51,13 +54,15 @@ const defaultRepository = {
   cancelCustomerAppointment,
   confirmCustomerAppointment,
   createServiceRequest,
+  getActiveService,
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
+  getRequestSchedulingDetails,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
-  listBookedAppointmentTimes,
+  listBookedAppointments,
   scheduleServiceRequest,
   rescheduleCustomerAppointment,
   setConversationState,
@@ -173,6 +178,34 @@ const changeNoticeMenu = {
   },
 };
 
+const postCountMenu = {
+  reply_markup: {
+    keyboard: [[{ text: BUTTONS.cancel }]],
+    resize_keyboard: true,
+    one_time_keyboard: true,
+    input_field_placeholder: "2",
+  },
+};
+
+function serviceSelectionMenu(services) {
+  return {
+    inline_keyboard: [
+      ...services.map((service) => [
+        {
+          text: `${service.name} · ${service.duration_minutes || 60} мин.`,
+          callback_data: `new_request:service:${service.id}`,
+        },
+      ]),
+      [
+        {
+          text: "❓ Другое / не знаю",
+          callback_data: "new_request:service:0",
+        },
+      ],
+    ],
+  };
+}
+
 function businessScheduleMenu(schedule) {
   const activeDays = new Set(schedule.workDays);
   const changeNoticeHours = businessChangeNoticeHours(schedule);
@@ -199,6 +232,12 @@ function businessScheduleMenu(schedule) {
         {
           text: `⏳ Изменение записи: ${changeNoticeHours} ч`,
           callback_data: "business_schedule:change_notice",
+        },
+      ],
+      [
+        {
+          text: `🚘 Сервисных постов: ${schedule.postCount || 2}`,
+          callback_data: "business_schedule:post_count",
         },
       ],
     ],
@@ -328,6 +367,12 @@ export async function handleTelegramUpdate(
     const businessChangeNoticeMatch = callbackData.match(
       /^business_schedule:change_notice$/
     );
+    const businessPostCountMatch = callbackData.match(
+      /^business_schedule:post_count$/
+    );
+    const newRequestServiceMatch = callbackData.match(
+      /^new_request:service:(\d+)$/
+    );
     const appointmentConfirmMatch = callbackData.match(
       /^appointment:(\d+):confirm$/
     );
@@ -346,6 +391,73 @@ export async function handleTelegramUpdate(
     const appointmentCancelKeepMatch = callbackData.match(
       /^appointment:(\d+):cancel_keep$/
     );
+
+    if (newRequestServiceMatch) {
+      const state = await repository.getConversationState(
+        env.DB,
+        callback.from?.id
+      );
+      if (state?.step !== "awaiting_request_service") {
+        await answerCallback(telegramApi, callback.id, "Выбор устарел");
+        return { handled: true, action: "request_service_rejected" };
+      }
+
+      const serviceId = Number(newRequestServiceMatch[1]);
+      const selectedService = serviceId === 0
+        ? { id: null, name: "Другое / не знаю", duration_minutes: 60 }
+        : await repository.getActiveService(env.DB, serviceId);
+      if (!selectedService) {
+        await answerCallback(telegramApi, callback.id, "Услуга недоступна");
+        return { handled: true, action: "request_service_rejected" };
+      }
+
+      const servicePayload = {
+        serviceId: selectedService.id,
+        serviceName: selectedService.name,
+        durationMinutes: Number(selectedService.duration_minutes) || 60,
+      };
+      await editReplyMarkup(
+        telegramApi,
+        callbackChatId,
+        callback.message.message_id,
+        { inline_keyboard: [] }
+      );
+      await answerCallback(telegramApi, callback.id, "Услуга выбрана");
+
+      if (state.payload?.problemText) {
+        await repository.setConversationState(
+          env.DB,
+          callback.from?.id,
+          "awaiting_phone",
+          { ...state.payload, ...servicePayload }
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          [`🔧 ${selectedService.name}`, "Укажите телефон для связи."].join("\n"),
+          phoneMenu
+        );
+        return { handled: true, action: "request_service_saved" };
+      }
+
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id,
+        "awaiting_problem",
+        servicePayload
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `🔧 Выбрано: ${selectedService.name}`,
+          "Опишите проблему с автомобилем одним сообщением.",
+          "Например: Hyundai Equus тянет вправо и появился стук.",
+        ].join("\n"),
+        cancelMenu
+      );
+      return { handled: true, action: "request_service_saved" };
+    }
 
     if (appointmentCancelMatch) {
       const requestId = Number(appointmentCancelMatch[1]);
@@ -603,16 +715,16 @@ export async function handleTelegramUpdate(
       }
 
       const currentTime = now();
-      const bookedTimes = new Set(
-        await repository.listBookedAppointmentTimes(
-          env.DB,
-          currentTime.toISOString()
-        )
+      const bookings = await repository.listBookedAppointments(
+        env.DB,
+        currentTime.toISOString()
       );
-      const slots = buildVisitSlots(currentTime, businessSchedule).filter(
-        (slot) =>
-          slot.value !== serviceRequest.scheduled_at &&
-          !bookedTimes.has(slot.value)
+      const slots = filterAvailableVisitSlots(
+        buildVisitSlots(currentTime, businessSchedule),
+        bookings,
+        serviceRequest.scheduled_duration_minutes || 60,
+        businessSchedule.postCount || 2,
+        requestId
       );
 
       if (!slots.length) {
@@ -737,7 +849,8 @@ export async function handleTelegramUpdate(
         !slotMatch &&
         !businessDayMatch &&
         !businessTimesMatch &&
-        !businessChangeNoticeMatch) ||
+        !businessChangeNoticeMatch &&
+        !businessPostCountMatch) ||
       !env.ADMIN_CHAT_ID ||
       String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
     ) {
@@ -838,18 +951,45 @@ export async function handleTelegramUpdate(
       return { handled: true, action: "business_change_notice_started" };
     }
 
+    if (businessPostCountMatch) {
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id || callbackChatId,
+        "awaiting_business_post_count",
+        {},
+        15
+      );
+      await answerCallback(telegramApi, callback.id, "Введите количество постов");
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          "🚘 Сколько автомобилей сервис может обслуживать одновременно?",
+          "Введите целое число от 1 до 10.",
+        ].join("\n"),
+        postCountMenu
+      );
+      return { handled: true, action: "business_post_count_started" };
+    }
+
     if (scheduleMatch) {
       const requestId = Number(scheduleMatch[1]);
       const currentTime = now();
-      const bookedTimes = new Set(
-        await repository.listBookedAppointmentTimes(
-          env.DB,
-          currentTime.toISOString()
-        )
+      const bookings = await repository.listBookedAppointments(
+        env.DB,
+        currentTime.toISOString()
       );
       const businessSchedule = await repository.getBusinessSchedule(env.DB);
-      const slots = buildVisitSlots(currentTime, businessSchedule).filter(
-        (slot) => !bookedTimes.has(slot.value)
+      const requestDetails = await repository.getRequestSchedulingDetails(
+        env.DB,
+        requestId
+      );
+      const slots = filterAvailableVisitSlots(
+        buildVisitSlots(currentTime, businessSchedule),
+        bookings,
+        requestDetails?.duration_minutes || 60,
+        businessSchedule.postCount || 2,
+        requestId
       );
 
       await answerCallback(
@@ -1021,7 +1161,7 @@ export async function handleTelegramUpdate(
   const command = parseCommand(message.text);
   const text = String(message.text || "").trim();
 
-  const createRequest = async (problemText, phone = null) => {
+  const createRequest = async (problemText, phone = null, service = {}) => {
     const customer = await repository.upsertCustomer(
       env.DB,
       message.from
@@ -1038,6 +1178,7 @@ export async function handleTelegramUpdate(
       {
         customerId: customer.id,
         problemText,
+        serviceId: service.serviceId || null,
       }
     );
 
@@ -1077,7 +1218,11 @@ export async function handleTelegramUpdate(
             phone: phone || customer.phone,
           },
           problemText,
-          aiAnalysis
+          aiAnalysis,
+          {
+            name: service.serviceName,
+            durationMinutes: service.durationMinutes,
+          }
         ),
         { reply_markup: adminStatusMenu(requestId) }
       );
@@ -1223,6 +1368,8 @@ export async function handleTelegramUpdate(
           ? "Изменение расписания отменено."
           : currentState?.step === "awaiting_business_change_notice"
             ? "Изменение правила записи отменено."
+          : currentState?.step === "awaiting_business_post_count"
+            ? "Изменение количества постов отменено."
           : currentState?.step?.startsWith("awaiting_appointment_cancel_")
             ? "Отмена визита прервана. Запись сохранена."
           : "Создание заявки отменено.",
@@ -1367,6 +1514,38 @@ export async function handleTelegramUpdate(
       };
     }
 
+    if (scheduleState?.step === "awaiting_business_post_count") {
+      const value = Number(command.text);
+      if (!/^\d{1,2}$/.test(command.text) || !Number.isInteger(value) || value < 1 || value > 10) {
+        await send(
+          telegramApi,
+          chatId,
+          "Введите целое число от 1 до 10.",
+          postCountMenu
+        );
+        return { handled: true, action: "business_post_count_invalid" };
+      }
+
+      const schedule = await repository.getBusinessSchedule(env.DB);
+      const updated = await repository.updateBusinessSchedule(env.DB, {
+        ...schedule,
+        postCount: value,
+      });
+      await repository.clearConversationState(env.DB, message.from.id);
+      await send(telegramApi, chatId, "✅ Количество сервисных постов обновлено.", userMenu);
+      await send(
+        telegramApi,
+        chatId,
+        formatBusinessSchedule(updated),
+        { reply_markup: businessScheduleMenu(updated) }
+      );
+      return {
+        handled: true,
+        action: "business_post_count_updated",
+        postCount: updated.postCount,
+      };
+    }
+
     if (scheduleState?.step === "awaiting_schedule_datetime") {
       const validation = parseVisitDateTime(command.text, now());
 
@@ -1435,22 +1614,19 @@ export async function handleTelegramUpdate(
     text === BUTTONS.request ||
     (command.type === "request" && !command.problemText)
   ) {
+    const services = await repository.listActiveServices(env.DB);
     await repository.setConversationState(
       env.DB,
       message.from.id,
-      "awaiting_problem"
+      "awaiting_request_service"
     );
     await send(
       telegramApi,
       chatId,
-      [
-        "Опишите проблему с автомобилем одним сообщением.",
-        "",
-        "Например: Hyundai Equus тянет вправо и появился стук.",
-      ].join("\n"),
-      cancelMenu
+      "🔧 Выберите услугу или нажмите «Другое / не знаю».",
+      { reply_markup: serviceSelectionMenu(services) }
     );
-    return { handled: true, action: "request_started" };
+    return { handled: true, action: "request_service_selection" };
   }
 
   if (command.type === "request") {
@@ -1466,7 +1642,20 @@ export async function handleTelegramUpdate(
       };
     }
 
-    return createRequest(validation.value);
+    const services = await repository.listActiveServices(env.DB);
+    await repository.setConversationState(
+      env.DB,
+      message.from.id,
+      "awaiting_request_service",
+      { problemText: validation.value }
+    );
+    await send(
+      telegramApi,
+      chatId,
+      "🔧 Выберите услугу или нажмите «Другое / не знаю».",
+      { reply_markup: serviceSelectionMenu(services) }
+    );
+    return { handled: true, action: "request_service_selection" };
   }
 
   if (command.type === "message") {
@@ -1495,7 +1684,7 @@ export async function handleTelegramUpdate(
         env.DB,
         message.from.id,
         "awaiting_phone",
-        { problemText: validation.value }
+        { ...state.payload, problemText: validation.value }
       );
       await send(
         telegramApi,
@@ -1544,7 +1733,7 @@ export async function handleTelegramUpdate(
     }
 
     const payload = {
-      problemText: state.payload?.problemText,
+      ...state.payload,
       phone: validation.value,
     };
     await repository.setConversationState(
@@ -1556,7 +1745,11 @@ export async function handleTelegramUpdate(
     await send(
       telegramApi,
       chatId,
-      formatRequestPreview(payload.problemText, payload.phone),
+      formatRequestPreview(
+        payload.problemText,
+        payload.phone,
+        payload.serviceName
+      ),
       confirmationMenu
     );
     return { handled: true, action: "request_preview" };
@@ -1572,7 +1765,8 @@ export async function handleTelegramUpdate(
     );
     return createRequest(
       state.payload.problemText,
-      state.payload.phone
+      state.payload.phone,
+      state.payload
     );
   }
 
