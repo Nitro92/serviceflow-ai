@@ -5,6 +5,7 @@ import {
   buildVisitSlots,
   buildHelpText,
   canCustomerChangeAppointment,
+  filterAvailableVisitSlots,
   formatAdminRequest,
   formatAppointmentReminder,
   formatBusinessSchedule,
@@ -231,10 +232,46 @@ test("business schedule is displayed in Russian", () => {
   const text = formatBusinessSchedule({
     workDays: [1, 3, 5],
     slotTimes: ["09:00", "15:30"],
+    postCount: 2,
   });
 
   assert.match(text, /Пн, Ср, Пт/);
   assert.match(text, /09:00, 15:30/);
+  assert.match(text, /Сервисных постов: 2/);
+});
+
+test("a slot stays available while at least one service post is free", () => {
+  const slots = [
+    { value: "2026-12-21T07:00:00.000Z", label: "пн • 21.12, 10:00" },
+  ];
+  const booking = {
+    id: 1,
+    scheduled_at: "2026-12-21T07:00:00.000Z",
+    scheduled_end_at: "2026-12-21T08:00:00.000Z",
+    service_post: 1,
+  };
+
+  assert.equal(
+    filterAvailableVisitSlots(slots, [booking], 60, 2).length,
+    1
+  );
+});
+
+test("a slot is hidden when all service posts overlap", () => {
+  const slots = [
+    { value: "2026-12-21T07:30:00.000Z", label: "пн • 21.12, 10:30" },
+  ];
+  const bookings = [1, 2].map((post) => ({
+    id: post,
+    scheduled_at: "2026-12-21T07:00:00.000Z",
+    scheduled_end_at: "2026-12-21T08:00:00.000Z",
+    service_post: post,
+  }));
+
+  assert.equal(
+    filterAvailableVisitSlots(slots, bookings, 60, 2).length,
+    0
+  );
 });
 
 test("appointment changes respect the configured notice period", () => {

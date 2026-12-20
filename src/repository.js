@@ -25,6 +25,17 @@ export async function listActiveServices(db) {
   return result.results || [];
 }
 
+export async function getActiveService(db, serviceId) {
+  return db
+    .prepare(
+      `SELECT id, name, category, price_from, duration_minutes
+       FROM services
+       WHERE id = ? AND is_active = 1`
+    )
+    .bind(serviceId)
+    .first();
+}
+
 export async function listCustomerRequests(
   db,
   telegramUserId,
@@ -32,9 +43,11 @@ export async function listCustomerRequests(
 ) {
   const result = await db
     .prepare(
-      `SELECT r.id, r.problem_text, r.status, r.scheduled_at, r.created_at
+      `SELECT r.id, r.problem_text, r.status, r.scheduled_at, r.created_at,
+              s.name AS service_name, s.duration_minutes
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
        WHERE c.telegram_user_id = ?
        ORDER BY r.id DESC
        LIMIT ?`
@@ -54,12 +67,17 @@ export async function listActiveRequests(db, limit = 20) {
          r.status,
          r.scheduled_at,
          r.created_at,
+         s.name AS service_name,
+         COALESCE(r.scheduled_duration_minutes, s.duration_minutes, 60)
+           AS duration_minutes,
+         r.service_post,
          c.first_name,
          c.username,
          c.phone,
          c.telegram_user_id
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
        WHERE r.status IN ('new', 'accepted', 'in_progress')
        ORDER BY r.id DESC
        LIMIT ?`
@@ -106,21 +124,35 @@ export async function upsertCustomer(db, telegramUser) {
 
 export async function createServiceRequest(
   db,
-  { customerId, problemText }
+  { customerId, problemText, serviceId = null }
 ) {
   const result = await db
     .prepare(
       `INSERT INTO service_requests (
          customer_id,
+         service_id,
          problem_text,
          status
        )
-       VALUES (?, ?, 'new')`
+       VALUES (?, ?, ?, 'new')`
     )
-    .bind(customerId, problemText)
+    .bind(customerId, serviceId, problemText)
     .run();
 
   return Number(result.meta?.last_row_id);
+}
+
+export async function getRequestSchedulingDetails(db, requestId) {
+  return db
+    .prepare(
+      `SELECT r.id, r.service_id, s.name AS service_name,
+              COALESCE(s.duration_minutes, 60) AS duration_minutes
+       FROM service_requests r
+       LEFT JOIN services s ON s.id = r.service_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
 }
 
 export async function updateCustomerPhone(db, customerId, phone) {
@@ -181,25 +213,70 @@ export async function scheduleServiceRequest(
   requestId,
   scheduledAt
 ) {
+  const details = await db
+    .prepare(
+      `SELECT COALESCE(s.duration_minutes, 60) AS duration_minutes
+       FROM service_requests r
+       LEFT JOIN services s ON s.id = r.service_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
+  const durationMinutes = Math.max(15, Number(details?.duration_minutes) || 60);
+  const scheduledEndAt = new Date(
+    new Date(scheduledAt).getTime() + durationMinutes * 60_000
+  ).toISOString();
   const result = await db
     .prepare(
-      `UPDATE service_requests
+      `WITH RECURSIVE posts(post) AS (
+         SELECT 1
+         UNION ALL
+         SELECT post + 1 FROM posts
+         WHERE post < COALESCE(
+           (SELECT post_count FROM business_schedule WHERE id = 1),
+           1
+         )
+       ),
+       available AS (
+         SELECT post
+         FROM posts
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM service_requests occupied
+           WHERE occupied.status IN ('accepted', 'in_progress')
+             AND occupied.id <> ?
+             AND COALESCE(occupied.service_post, 1) = posts.post
+             AND occupied.scheduled_at < ?
+             AND COALESCE(
+               occupied.scheduled_end_at,
+               strftime('%Y-%m-%dT%H:%M:%fZ', occupied.scheduled_at, '+60 minutes')
+             ) > ?
+         )
+         ORDER BY post
+         LIMIT 1
+       )
+       UPDATE service_requests
        SET scheduled_at = ?,
+           scheduled_end_at = ?,
+           scheduled_duration_minutes = ?,
+           service_post = (SELECT post FROM available),
            customer_confirmed_at = NULL,
            reminder_24h_sent_at = NULL,
            reminder_2h_sent_at = NULL,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?
          AND status = 'accepted'
-         AND NOT EXISTS (
-           SELECT 1
-           FROM service_requests occupied
-           WHERE occupied.scheduled_at = ?
-             AND occupied.status IN ('accepted', 'in_progress')
-             AND occupied.id <> ?
-         )`
+         AND EXISTS (SELECT 1 FROM available)`
     )
-    .bind(scheduledAt, requestId, scheduledAt, requestId)
+    .bind(
+      requestId,
+      scheduledEndAt,
+      scheduledAt,
+      scheduledAt,
+      scheduledEndAt,
+      durationMinutes,
+      requestId
+    )
     .run();
 
   if (Number(result.meta?.changes || 0) === 0) return null;
@@ -210,6 +287,9 @@ export async function scheduleServiceRequest(
          r.id,
          r.status,
          r.scheduled_at,
+         r.scheduled_end_at,
+         r.scheduled_duration_minutes,
+         r.service_post,
          c.telegram_user_id AS customer_telegram_user_id
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
@@ -226,9 +306,14 @@ export async function getCustomerScheduledRequest(
 ) {
   return db
     .prepare(
-      `SELECT r.id, r.scheduled_at, r.customer_confirmed_at
+      `SELECT r.id, r.scheduled_at, r.scheduled_end_at,
+              COALESCE(r.scheduled_duration_minutes, s.duration_minutes, 60)
+                AS scheduled_duration_minutes,
+              r.service_post, r.customer_confirmed_at,
+              s.name AS service_name
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
        WHERE r.id = ?
          AND c.telegram_user_id = ?
          AND r.status = 'accepted'
@@ -289,10 +374,48 @@ export async function rescheduleCustomerAppointment(
   );
   if (!current) return null;
 
+  const durationMinutes = Math.max(
+    15,
+    Number(current.scheduled_duration_minutes) || 60
+  );
+  const scheduledEndAt = new Date(
+    new Date(scheduledAt).getTime() + durationMinutes * 60_000
+  ).toISOString();
+
   const result = await db
     .prepare(
-      `UPDATE service_requests
+      `WITH RECURSIVE posts(post) AS (
+         SELECT 1
+         UNION ALL
+         SELECT post + 1 FROM posts
+         WHERE post < COALESCE(
+           (SELECT post_count FROM business_schedule WHERE id = 1),
+           1
+         )
+       ),
+       available AS (
+         SELECT post
+         FROM posts
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM service_requests occupied
+           WHERE occupied.status IN ('accepted', 'in_progress')
+             AND occupied.id <> ?
+             AND COALESCE(occupied.service_post, 1) = posts.post
+             AND occupied.scheduled_at < ?
+             AND COALESCE(
+               occupied.scheduled_end_at,
+               strftime('%Y-%m-%dT%H:%M:%fZ', occupied.scheduled_at, '+60 minutes')
+             ) > ?
+         )
+         ORDER BY post
+         LIMIT 1
+       )
+       UPDATE service_requests
        SET scheduled_at = ?,
+           scheduled_end_at = ?,
+           scheduled_duration_minutes = ?,
+           service_post = (SELECT post FROM available),
            customer_confirmed_at = NULL,
            reminder_24h_sent_at = NULL,
            reminder_2h_sent_at = NULL,
@@ -306,21 +429,18 @@ export async function rescheduleCustomerAppointment(
            WHERE c.id = service_requests.customer_id
              AND c.telegram_user_id = ?
          )
-         AND NOT EXISTS (
-           SELECT 1
-           FROM service_requests occupied
-           WHERE occupied.scheduled_at = ?
-             AND occupied.status IN ('accepted', 'in_progress')
-             AND occupied.id <> ?
-         )`
+         AND EXISTS (SELECT 1 FROM available)`
     )
     .bind(
+      requestId,
+      scheduledEndAt,
       scheduledAt,
+      scheduledAt,
+      scheduledEndAt,
+      durationMinutes,
       requestId,
       currentAppointmentMustBeAfter,
-      String(telegramUserId),
-      scheduledAt,
-      requestId
+      String(telegramUserId)
     )
     .run();
 
@@ -330,6 +450,8 @@ export async function rescheduleCustomerAppointment(
     id: requestId,
     previous_scheduled_at: current.scheduled_at,
     scheduled_at: scheduledAt,
+    scheduled_end_at: scheduledEndAt,
+    scheduled_duration_minutes: durationMinutes,
   };
 }
 
@@ -392,6 +514,25 @@ export async function listBookedAppointmentTimes(db, fromAt) {
     .all();
 
   return (result.results || []).map((row) => row.scheduled_at);
+}
+
+export async function listBookedAppointments(db, fromAt) {
+  const result = await db
+    .prepare(
+      `SELECT id, scheduled_at, scheduled_end_at,
+              COALESCE(scheduled_duration_minutes, 60)
+                AS scheduled_duration_minutes,
+              COALESCE(service_post, 1) AS service_post
+       FROM service_requests
+       WHERE scheduled_at IS NOT NULL
+         AND COALESCE(scheduled_end_at, scheduled_at) >= ?
+         AND status IN ('accepted', 'in_progress')
+       ORDER BY scheduled_at`
+    )
+    .bind(fromAt)
+    .all();
+
+  return result.results || [];
 }
 
 export async function listDueAppointmentReminders(db, now = new Date()) {
@@ -493,6 +634,7 @@ const DEFAULT_SCHEDULE = Object.freeze({
   horizonDays: 14,
   slotLimit: 12,
   changeNoticeHours: 2,
+  postCount: 2,
 });
 
 function parseJsonArray(value, fallback) {
@@ -508,7 +650,7 @@ export async function getBusinessSchedule(db) {
   const row = await db
     .prepare(
       `SELECT work_days_json, slot_times_json, horizon_days, slot_limit,
-              change_notice_hours
+              change_notice_hours, post_count
        FROM business_schedule
        WHERE id = 1`
     )
@@ -530,12 +672,15 @@ export async function getBusinessSchedule(db) {
     changeNoticeHours: Number.isInteger(Number(row.change_notice_hours))
       ? Number(row.change_notice_hours)
       : DEFAULT_SCHEDULE.changeNoticeHours,
+    postCount: Number.isInteger(Number(row.post_count))
+      ? Number(row.post_count)
+      : DEFAULT_SCHEDULE.postCount,
   };
 }
 
 export async function updateBusinessSchedule(
   db,
-  { workDays, slotTimes, changeNoticeHours }
+  { workDays, slotTimes, changeNoticeHours, postCount }
 ) {
   await db
     .prepare(
@@ -543,13 +688,15 @@ export async function updateBusinessSchedule(
        SET work_days_json = ?,
            slot_times_json = ?,
            change_notice_hours = ?,
+           post_count = ?,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = 1`
     )
     .bind(
       JSON.stringify(workDays),
       JSON.stringify(slotTimes),
-      changeNoticeHours
+      changeNoticeHours,
+      postCount
     )
     .run();
 
