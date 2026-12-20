@@ -12,6 +12,7 @@ export const DEFAULT_BUSINESS_SCHEDULE = Object.freeze({
   horizonDays: 14,
   slotLimit: 12,
   changeNoticeHours: 2,
+  postCount: 2,
 });
 
 const WEEKDAY_LABELS = Object.freeze({
@@ -275,6 +276,47 @@ export function buildVisitSlots(
   return slots;
 }
 
+export function filterAvailableVisitSlots(
+  slots,
+  bookings,
+  durationMinutes,
+  postCount,
+  excludeRequestId = null
+) {
+  const duration = Number(durationMinutes);
+  const capacity = Number(postCount);
+  if (!Number.isFinite(duration) || duration <= 0) return [];
+  if (!Number.isInteger(capacity) || capacity < 1) return [];
+
+  return slots.filter((slot) => {
+    const start = new Date(slot.value).getTime();
+    const end = start + duration * 60_000;
+    if (!Number.isFinite(start)) return false;
+
+    for (let post = 1; post <= capacity; post += 1) {
+      const occupied = bookings.some((booking) => {
+        if (
+          excludeRequestId !== null &&
+          Number(booking.id) === Number(excludeRequestId)
+        ) {
+          return false;
+        }
+        if (Number(booking.service_post || 1) !== post) return false;
+        const occupiedStart = new Date(booking.scheduled_at).getTime();
+        const occupiedDuration = Number(
+          booking.scheduled_duration_minutes || 60
+        );
+        const occupiedEnd = booking.scheduled_end_at
+          ? new Date(booking.scheduled_end_at).getTime()
+          : occupiedStart + occupiedDuration * 60_000;
+        return occupiedStart < end && occupiedEnd > start;
+      });
+      if (!occupied) return true;
+    }
+    return false;
+  });
+}
+
 export function parseScheduleTimes(value) {
   const tokens = String(value || "")
     .trim()
@@ -322,12 +364,16 @@ export function formatBusinessSchedule(schedule = DEFAULT_BUSINESS_SCHEDULE) {
   const changeNoticeHours = Number.isInteger(schedule.changeNoticeHours)
     ? schedule.changeNoticeHours
     : DEFAULT_BUSINESS_SCHEDULE.changeNoticeHours;
+  const postCount = Number.isInteger(schedule.postCount)
+    ? schedule.postCount
+    : DEFAULT_BUSINESS_SCHEDULE.postCount;
 
   return [
     "⚙️ Расписание автосервиса",
     "",
     `Рабочие дни: ${workDays.map((day) => WEEKDAY_LABELS[day]).join(", ")}`,
     `Время приёма: ${slotTimes.join(", ")}`,
+    `Сервисных постов: ${postCount}`,
     changeNoticeHours === 0
       ? "Изменение записи клиентом: без ограничения по времени"
       : `Изменение записи клиентом: не позднее чем за ${changeNoticeHours} ч`,
@@ -374,7 +420,11 @@ export function formatServiceList(services) {
       ? `от ${price.toLocaleString("ru-RU")} ₽`
       : "цена по запросу";
 
-    return `${index + 1}. ${service.name} — ${priceText}`;
+    const duration = Number(service.duration_minutes);
+    const durationText = Number.isFinite(duration) && duration > 0
+      ? `, ${duration} мин.`
+      : "";
+    return `${index + 1}. ${service.name} — ${priceText}${durationText}`;
   });
 
   return [
@@ -399,7 +449,8 @@ export function formatAdminRequest(
   requestId,
   customer,
   problemText,
-  aiAnalysis = null
+  aiAnalysis = null,
+  service = null
 ) {
   const username = customer.username
     ? `@${customer.username}`
@@ -448,17 +499,22 @@ export function formatAdminRequest(
     `Логин в Telegram: ${username}`,
     `ID в Telegram: ${customer.telegramUserId}`,
     `Телефон: ${customer.phone || "не указан"}`,
+    `Услуга: ${service?.name || "не определена"}`,
+    ...(service?.durationMinutes
+      ? [`Длительность: ${service.durationMinutes} мин.`]
+      : []),
     "",
     problemText,
     ...aiBlock,
   ].join("\n");
 }
 
-export function formatRequestPreview(problemText, phone) {
+export function formatRequestPreview(problemText, phone, serviceName = null) {
   return [
     "Проверьте заявку:",
     "",
     `Проблема: ${problemText}`,
+    `Услуга: ${serviceName || "не определена"}`,
     `Телефон: ${phone}`,
     "",
     "Если всё верно, нажмите «✅ Отправить заявку».",
@@ -556,6 +612,9 @@ export function formatCustomerRequests(requests) {
       (request) => [
         `#${request.id} — ${statusLabel(request.status)}`,
         request.problem_text,
+        ...(request.service_name
+          ? [`🔧 ${request.service_name}`]
+          : []),
         ...(request.scheduled_at
           ? [`📅 ${formatVisitDateTime(request.scheduled_at)} (МСК)`]
           : []),
@@ -575,6 +634,13 @@ export function formatActiveRequest(request) {
     `Клиент: ${request.first_name || "Без имени"}`,
     `Логин в Telegram: ${username}`,
     `Телефон: ${request.phone || "не указан"}`,
+    `Услуга: ${request.service_name || "не определена"}`,
+    ...(request.duration_minutes
+      ? [`Длительность: ${request.duration_minutes} мин.`]
+      : []),
+    ...(request.service_post
+      ? [`Пост: №${request.service_post}`]
+      : []),
     ...(request.scheduled_at
       ? [`Визит: ${formatVisitDateTime(request.scheduled_at)} (МСК)`]
       : []),
