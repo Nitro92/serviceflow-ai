@@ -274,6 +274,30 @@ test("a slot is hidden when all service posts overlap", () => {
   );
 });
 
+test("a slot is hidden when the assigned master is occupied", () => {
+  const slots = [
+    { value: "2026-12-21T07:30:00.000Z", label: "пн • 21.12, 10:30" },
+  ];
+  const bookings = [
+    {
+      id: 1,
+      scheduled_at: "2026-12-21T07:00:00.000Z",
+      scheduled_end_at: "2026-12-21T08:00:00.000Z",
+      service_post: 1,
+      assigned_master_id: 7,
+    },
+  ];
+
+  assert.equal(
+    filterAvailableVisitSlots(slots, bookings, 60, 2, null, 7).length,
+    0
+  );
+  assert.equal(
+    filterAvailableVisitSlots(slots, bookings, 60, 2, null, 8).length,
+    1
+  );
+});
+
 test("appointment changes respect the configured notice period", () => {
   const now = new Date("2026-12-19T10:00:00.000Z");
 
