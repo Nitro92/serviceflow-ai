@@ -36,6 +36,102 @@ export async function getActiveService(db, serviceId) {
     .first();
 }
 
+export async function listServiceMasters(db, activeOnly = false) {
+  const result = await db
+    .prepare(
+      `SELECT id, name, telegram_user_id, is_active
+       FROM service_masters
+       WHERE (? = 0 OR is_active = 1)
+       ORDER BY is_active DESC, name, id`
+    )
+    .bind(activeOnly ? 1 : 0)
+    .all();
+
+  return result.results || [];
+}
+
+export async function createServiceMaster(db, name) {
+  const normalizedName = String(name || "").replace(/\s+/g, " ").trim();
+  const result = await db
+    .prepare(
+      `INSERT INTO service_masters (name)
+       VALUES (?)`
+    )
+    .bind(normalizedName)
+    .run();
+
+  return db
+    .prepare(
+      `SELECT id, name, telegram_user_id, is_active
+       FROM service_masters WHERE id = ?`
+    )
+    .bind(Number(result.meta?.last_row_id))
+    .first();
+}
+
+export async function toggleServiceMaster(db, masterId) {
+  const result = await db
+    .prepare(
+      `UPDATE service_masters
+       SET is_active = CASE is_active WHEN 1 THEN 0 ELSE 1 END,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .bind(masterId)
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+  return db
+    .prepare(
+      `SELECT id, name, telegram_user_id, is_active
+       FROM service_masters WHERE id = ?`
+    )
+    .bind(masterId)
+    .first();
+}
+
+export async function assignRequestMaster(db, requestId, masterId) {
+  const result = await db
+    .prepare(
+      `UPDATE service_requests
+       SET assigned_master_id = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND status IN ('accepted', 'in_progress')
+         AND EXISTS (
+           SELECT 1 FROM service_masters m
+           WHERE m.id = ? AND m.is_active = 1
+         )
+         AND (
+           scheduled_at IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM service_requests occupied
+             WHERE occupied.id <> service_requests.id
+               AND occupied.status IN ('accepted', 'in_progress')
+               AND occupied.assigned_master_id = ?
+               AND occupied.scheduled_at < service_requests.scheduled_end_at
+               AND COALESCE(
+                 occupied.scheduled_end_at,
+                 strftime('%Y-%m-%dT%H:%M:%fZ', occupied.scheduled_at, '+60 minutes')
+               ) > service_requests.scheduled_at
+           )
+         )`
+    )
+    .bind(masterId, requestId, masterId, masterId)
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+  return db
+    .prepare(
+      `SELECT r.id, r.assigned_master_id, m.name AS master_name
+       FROM service_requests r
+       JOIN service_masters m ON m.id = r.assigned_master_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
+}
+
 export async function listCustomerRequests(
   db,
   telegramUserId,
@@ -71,6 +167,8 @@ export async function listActiveRequests(db, limit = 20) {
          COALESCE(r.scheduled_duration_minutes, s.duration_minutes, 60)
            AS duration_minutes,
          r.service_post,
+         r.assigned_master_id,
+         m.name AS master_name,
          c.first_name,
          c.username,
          c.phone,
@@ -78,6 +176,7 @@ export async function listActiveRequests(db, limit = 20) {
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
        LEFT JOIN services s ON s.id = r.service_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
        WHERE r.status IN ('new', 'accepted', 'in_progress')
        ORDER BY r.id DESC
        LIMIT ?`
@@ -145,10 +244,12 @@ export async function createServiceRequest(
 export async function getRequestSchedulingDetails(db, requestId) {
   return db
     .prepare(
-      `SELECT r.id, r.service_id, s.name AS service_name,
+      `SELECT r.id, r.service_id, r.assigned_master_id,
+              m.name AS master_name, s.name AS service_name,
               COALESCE(s.duration_minutes, 60) AS duration_minutes
        FROM service_requests r
        LEFT JOIN services s ON s.id = r.service_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
        WHERE r.id = ?`
     )
     .bind(requestId)
@@ -215,7 +316,8 @@ export async function scheduleServiceRequest(
 ) {
   const details = await db
     .prepare(
-      `SELECT COALESCE(s.duration_minutes, 60) AS duration_minutes
+      `SELECT COALESCE(s.duration_minutes, 60) AS duration_minutes,
+              r.assigned_master_id
        FROM service_requests r
        LEFT JOIN services s ON s.id = r.service_id
        WHERE r.id = ?`
@@ -223,6 +325,9 @@ export async function scheduleServiceRequest(
     .bind(requestId)
     .first();
   const durationMinutes = Math.max(15, Number(details?.duration_minutes) || 60);
+  const assignedMasterId = details?.assigned_master_id
+    ? Number(details.assigned_master_id)
+    : null;
   const scheduledEndAt = new Date(
     new Date(scheduledAt).getTime() + durationMinutes * 60_000
   ).toISOString();
@@ -266,6 +371,21 @@ export async function scheduleServiceRequest(
            updated_at = CURRENT_TIMESTAMP
        WHERE id = ?
          AND status = 'accepted'
+         AND (
+           ? IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM service_requests occupied_master
+             WHERE occupied_master.id <> service_requests.id
+               AND occupied_master.status IN ('accepted', 'in_progress')
+               AND occupied_master.assigned_master_id = ?
+               AND occupied_master.scheduled_at < ?
+               AND COALESCE(
+                 occupied_master.scheduled_end_at,
+                 strftime('%Y-%m-%dT%H:%M:%fZ', occupied_master.scheduled_at, '+60 minutes')
+               ) > ?
+           )
+         )
          AND EXISTS (SELECT 1 FROM available)`
     )
     .bind(
@@ -275,7 +395,11 @@ export async function scheduleServiceRequest(
       scheduledAt,
       scheduledEndAt,
       durationMinutes,
-      requestId
+      requestId,
+      assignedMasterId,
+      assignedMasterId,
+      scheduledEndAt,
+      scheduledAt
     )
     .run();
 
@@ -290,9 +414,12 @@ export async function scheduleServiceRequest(
          r.scheduled_end_at,
          r.scheduled_duration_minutes,
          r.service_post,
+         r.assigned_master_id,
+         m.name AS master_name,
          c.telegram_user_id AS customer_telegram_user_id
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
        WHERE r.id = ?`
     )
     .bind(requestId)
@@ -310,10 +437,12 @@ export async function getCustomerScheduledRequest(
               COALESCE(r.scheduled_duration_minutes, s.duration_minutes, 60)
                 AS scheduled_duration_minutes,
               r.service_post, r.customer_confirmed_at,
+              r.assigned_master_id, m.name AS master_name,
               s.name AS service_name
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
        LEFT JOIN services s ON s.id = r.service_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
        WHERE r.id = ?
          AND c.telegram_user_id = ?
          AND r.status = 'accepted'
@@ -423,6 +552,21 @@ export async function rescheduleCustomerAppointment(
        WHERE id = ?
          AND status = 'accepted'
          AND scheduled_at > ?
+         AND (
+           ? IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM service_requests occupied_master
+             WHERE occupied_master.id <> service_requests.id
+               AND occupied_master.status IN ('accepted', 'in_progress')
+               AND occupied_master.assigned_master_id = ?
+               AND occupied_master.scheduled_at < ?
+               AND COALESCE(
+                 occupied_master.scheduled_end_at,
+                 strftime('%Y-%m-%dT%H:%M:%fZ', occupied_master.scheduled_at, '+60 minutes')
+               ) > ?
+           )
+         )
          AND EXISTS (
            SELECT 1
            FROM customers c
@@ -440,6 +584,10 @@ export async function rescheduleCustomerAppointment(
       durationMinutes,
       requestId,
       currentAppointmentMustBeAfter,
+      current.assigned_master_id || null,
+      current.assigned_master_id || null,
+      scheduledEndAt,
+      scheduledAt,
       String(telegramUserId)
     )
     .run();
@@ -452,6 +600,8 @@ export async function rescheduleCustomerAppointment(
     scheduled_at: scheduledAt,
     scheduled_end_at: scheduledEndAt,
     scheduled_duration_minutes: durationMinutes,
+    assigned_master_id: current.assigned_master_id,
+    master_name: current.master_name,
   };
 }
 
@@ -522,7 +672,8 @@ export async function listBookedAppointments(db, fromAt) {
       `SELECT id, scheduled_at, scheduled_end_at,
               COALESCE(scheduled_duration_minutes, 60)
                 AS scheduled_duration_minutes,
-              COALESCE(service_post, 1) AS service_post
+              COALESCE(service_post, 1) AS service_post,
+              assigned_master_id
        FROM service_requests
        WHERE scheduled_at IS NOT NULL
          AND COALESCE(scheduled_end_at, scheduled_at) >= ?

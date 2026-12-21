@@ -29,6 +29,18 @@ function createDependencies() {
     async listActiveRequests() {
       return [];
     },
+    async listServiceMasters() {
+      return [];
+    },
+    async createServiceMaster(db, name) {
+      return { id: 1, name, is_active: 1 };
+    },
+    async toggleServiceMaster() {
+      return null;
+    },
+    async assignRequestMaster() {
+      return null;
+    },
     async listBookedAppointmentTimes() {
       return [];
     },
@@ -220,6 +232,11 @@ test("admin can list active requests with controls", async () => {
   assert.equal(
     dependencies.messages[1].options.reply_markup.inline_keyboard[1][0]
       .text,
+    "👨‍🔧 Назначить мастера"
+  );
+  assert.equal(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[2][0]
+      .text,
     "🔧 В работу"
   );
 });
@@ -409,6 +426,10 @@ test("admin can accept a new request", async () => {
   );
   assert.equal(
     dependencies.messages[1].replyMarkup.inline_keyboard[1][0].text,
+    "👨‍🔧 Назначить мастера"
+  );
+  assert.equal(
+    dependencies.messages[1].replyMarkup.inline_keyboard[2][0].text,
     "🔧 В работу"
   );
 });
@@ -504,6 +525,54 @@ test("admin can open business schedule", async () => {
   assert.equal(keyboard[2][0].text, "🕐 Изменить время приёма");
   assert.equal(keyboard[3][0].text, "⏳ Изменение записи: 2 ч");
   assert.equal(keyboard[4][0].text, "🚘 Сервисных постов: 2");
+});
+
+test("admin can open master directory", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.listServiceMasters = async () => [
+    { id: 7, name: "Алексей", is_active: 1 },
+  ];
+  const update = createUpdate("👨‍🔧 Мастера");
+  update.message.chat.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "masters");
+  assert.match(dependencies.messages[0].text, /Алексей/);
+  assert.equal(
+    dependencies.messages[0].options.reply_markup.inline_keyboard[0][0]
+      .callback_data,
+    "master:7:toggle"
+  );
+});
+
+test("admin can assign a master to a request", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.assignRequestMaster = async () => ({
+    id: 42,
+    assigned_master_id: 7,
+    master_name: "Алексей",
+  });
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-assign",
+        data: "request:42:master:7",
+        from: { id: 999 },
+        message: { message_id: 12, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_master_assigned");
+  assert.match(dependencies.messages.at(-1).text, /Алексей/);
 });
 
 test("admin can update appointment change notice", async () => {
@@ -1020,6 +1089,7 @@ test("customer appointment action is rejected when ownership does not match", as
 
 test("customer can start appointment cancellation", async () => {
   const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-20T07:00:00.000Z");
   dependencies.repository.getCustomerScheduledRequest = async () => ({
     id: 42,
     scheduled_at: "2026-12-21T07:00:00.000Z",
