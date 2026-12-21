@@ -281,7 +281,8 @@ export function filterAvailableVisitSlots(
   bookings,
   durationMinutes,
   postCount,
-  excludeRequestId = null
+  excludeRequestId = null,
+  assignedMasterId = null
 ) {
   const duration = Number(durationMinutes);
   const capacity = Number(postCount);
@@ -292,6 +293,31 @@ export function filterAvailableVisitSlots(
     const start = new Date(slot.value).getTime();
     const end = start + duration * 60_000;
     if (!Number.isFinite(start)) return false;
+
+    if (assignedMasterId !== null) {
+      const masterOccupied = bookings.some((booking) => {
+        if (
+          excludeRequestId !== null &&
+          Number(booking.id) === Number(excludeRequestId)
+        ) {
+          return false;
+        }
+        if (
+          Number(booking.assigned_master_id) !== Number(assignedMasterId)
+        ) {
+          return false;
+        }
+        const occupiedStart = new Date(booking.scheduled_at).getTime();
+        const occupiedDuration = Number(
+          booking.scheduled_duration_minutes || 60
+        );
+        const occupiedEnd = booking.scheduled_end_at
+          ? new Date(booking.scheduled_end_at).getTime()
+          : occupiedStart + occupiedDuration * 60_000;
+        return occupiedStart < end && occupiedEnd > start;
+      });
+      if (masterOccupied) return false;
+    }
 
     for (let post = 1; post <= capacity; post += 1) {
       const occupied = bookings.some((booking) => {
@@ -535,11 +561,16 @@ export function formatStatusNotification(requestId, status) {
   ].join("\n");
 }
 
-export function formatScheduleNotification(requestId, scheduledAt) {
+export function formatScheduleNotification(
+  requestId,
+  scheduledAt,
+  masterName = null
+) {
   return [
     "📅 Визит в автосервис назначен",
     `Заявка: #${requestId}`,
     `Дата и время: ${formatVisitDateTime(scheduledAt)} (МСК)`,
+    ...(masterName ? [`Мастер: ${masterName}`] : []),
     "Если время не подходит, свяжитесь с администратором.",
   ].join("\n");
 }
@@ -640,6 +671,9 @@ export function formatActiveRequest(request) {
       : []),
     ...(request.service_post
       ? [`Пост: №${request.service_post}`]
+      : []),
+    ...(request.master_name
+      ? [`Мастер: ${request.master_name}`]
       : []),
     ...(request.scheduled_at
       ? [`Визит: ${formatVisitDateTime(request.scheduled_at)} (МСК)`]
