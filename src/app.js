@@ -32,6 +32,7 @@ import {
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
+  getServiceMaster,
   getRequestSchedulingDetails,
   listActiveRequests,
   listActiveServices,
@@ -42,6 +43,7 @@ import {
   rescheduleCustomerAppointment,
   setConversationState,
   toggleServiceMaster,
+  updateServiceMasterSchedule,
   updateBusinessSchedule,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -64,6 +66,7 @@ const defaultRepository = {
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
+  getServiceMaster,
   getRequestSchedulingDetails,
   listActiveRequests,
   listActiveServices,
@@ -74,6 +77,7 @@ const defaultRepository = {
   rescheduleCustomerAppointment,
   setConversationState,
   toggleServiceMaster,
+  updateServiceMasterSchedule,
   updateBusinessSchedule,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -211,7 +215,11 @@ function masterDirectoryMenu(masters) {
     inline_keyboard: [
       ...masters.map((master) => [
         {
-          text: `${Number(master.is_active) === 1 ? "✅" : "▫️"} ${master.name}`,
+          text: `⚙️ ${master.name}`,
+          callback_data: `master:${master.id}:settings`,
+        },
+        {
+          text: Number(master.is_active) === 1 ? "✅ Работает" : "▫️ Выключен",
           callback_data: `master:${master.id}:toggle`,
         },
       ]),
@@ -243,8 +251,94 @@ function formatMasterDirectory(masters) {
         `${Number(master.is_active) === 1 ? "✅" : "▫️"} ${master.name}`
     ),
     "",
-    "Нажмите на мастера, чтобы включить или выключить его.",
+    "⚙️ — личное расписание. Вторая кнопка включает или выключает мастера.",
   ].join("\n");
+}
+
+function parseStoredArray(value) {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function effectiveMasterSchedule(master, businessSchedule) {
+  const masterWorkDays = master?.workDays ||
+    parseStoredArray(master?.master_work_days_json);
+  const masterSlotTimes = master?.slotTimes ||
+    parseStoredArray(master?.master_slot_times_json);
+  return {
+    ...businessSchedule,
+    workDays: masterWorkDays || businessSchedule.workDays,
+    slotTimes: masterSlotTimes || businessSchedule.slotTimes,
+  };
+}
+
+function scheduleAllowsDateTime(scheduledAt, schedule) {
+  const date = new Date(scheduledAt);
+  if (Number.isNaN(date.getTime())) return false;
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Europe/Moscow",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    })
+      .formatToParts(date)
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, part.value])
+  );
+  const weekday = {
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6,
+    Sun: 7,
+  }[parts.weekday];
+  const time = `${parts.hour}:${parts.minute}`;
+  return schedule.workDays.includes(weekday) && schedule.slotTimes.includes(time);
+}
+
+function formatMasterSchedule(master, businessSchedule) {
+  const schedule = effectiveMasterSchedule(master, businessSchedule);
+  const labels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+  return [
+    `👨‍🔧 Мастер: ${master.name}`,
+    `Статус: ${Number(master.is_active) === 1 ? "✅ работает" : "▫️ выключен"}`,
+    `График: ${master.workDays || master.slotTimes ? "индивидуальный" : "общий автосервиса"}`,
+    `Рабочие дни: ${schedule.workDays.map((day) => labels[day - 1]).join(", ")}`,
+    `Время приёма: ${schedule.slotTimes.join(", ")}`,
+  ].join("\n");
+}
+
+function masterScheduleMenu(master, businessSchedule) {
+  const schedule = effectiveMasterSchedule(master, businessSchedule);
+  const activeDays = new Set(schedule.workDays);
+  const labels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+  const days = labels.map((label, index) => ({
+    text: `${activeDays.has(index + 1) ? "✅" : "▫️"} ${label}`,
+    callback_data: `master:${master.id}:day:${index + 1}`,
+  }));
+  return {
+    inline_keyboard: [
+      days.slice(0, 4),
+      days.slice(4),
+      [{
+        text: "🕐 Изменить время приёма",
+        callback_data: `master:${master.id}:times`,
+      }],
+      [{
+        text: "↩️ Использовать общее расписание",
+        callback_data: `master:${master.id}:reset_schedule`,
+      }],
+    ],
+  };
 }
 
 function serviceSelectionMenu(services) {
@@ -434,6 +528,12 @@ export async function handleTelegramUpdate(
     );
     const masterAddMatch = callbackData.match(/^master:add$/);
     const masterToggleMatch = callbackData.match(/^master:(\d+):toggle$/);
+    const masterSettingsMatch = callbackData.match(/^master:(\d+):settings$/);
+    const masterDayMatch = callbackData.match(/^master:(\d+):day:([1-7])$/);
+    const masterTimesMatch = callbackData.match(/^master:(\d+):times$/);
+    const masterResetScheduleMatch = callbackData.match(
+      /^master:(\d+):reset_schedule$/
+    );
     const requestMasterMatch = callbackData.match(
       /^request:(\d+):master$/
     );
@@ -790,7 +890,10 @@ export async function handleTelegramUpdate(
         currentTime.toISOString()
       );
       const slots = filterAvailableVisitSlots(
-        buildVisitSlots(currentTime, businessSchedule),
+        buildVisitSlots(
+          currentTime,
+          effectiveMasterSchedule(serviceRequest, businessSchedule)
+        ),
         bookings,
         serviceRequest.scheduled_duration_minutes || 60,
         businessSchedule.postCount || 2,
@@ -849,7 +952,35 @@ export async function handleTelegramUpdate(
         );
         return { handled: true, action: "appointment_reschedule_slot_expired" };
       }
+      const currentRequest = await repository.getCustomerScheduledRequest(
+        env.DB,
+        requestId,
+        callback.from?.id
+      );
+      if (!currentRequest) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Запись уже изменилась"
+        );
+        return { handled: true, action: "appointment_reschedule_slot_rejected" };
+      }
       const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const masterSchedule = effectiveMasterSchedule(
+        currentRequest,
+        businessSchedule
+      );
+      if (
+        currentRequest.assigned_master_id &&
+        !scheduleAllowsDateTime(scheduledAt, masterSchedule)
+      ) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Это время больше недоступно у мастера"
+        );
+        return { handled: true, action: "appointment_reschedule_master_unavailable" };
+      }
       const changeNoticeHours = businessChangeNoticeHours(businessSchedule);
       const changeDeadline = new Date(
         now().getTime() + changeNoticeHours * 60 * 60_000
@@ -925,6 +1056,10 @@ export async function handleTelegramUpdate(
         !businessPostCountMatch &&
         !masterAddMatch &&
         !masterToggleMatch &&
+        !masterSettingsMatch &&
+        !masterDayMatch &&
+        !masterTimesMatch &&
+        !masterResetScheduleMatch &&
         !requestMasterMatch &&
         !requestMasterAssignMatch) ||
       !env.ADMIN_CHAT_ID ||
@@ -980,6 +1115,124 @@ export async function handleTelegramUpdate(
       return { handled: true, action: "master_toggled", masterId: master.id };
     }
 
+    if (masterSettingsMatch) {
+      const masterId = Number(masterSettingsMatch[1]);
+      const [master, businessSchedule] = await Promise.all([
+        repository.getServiceMaster(env.DB, masterId),
+        repository.getBusinessSchedule(env.DB),
+      ]);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_settings_rejected" };
+      }
+      await answerCallback(telegramApi, callback.id, "Настройки мастера");
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatMasterSchedule(master, businessSchedule),
+        { reply_markup: masterScheduleMenu(master, businessSchedule) }
+      );
+      return { handled: true, action: "master_settings", masterId };
+    }
+
+    if (masterDayMatch) {
+      const masterId = Number(masterDayMatch[1]);
+      const day = Number(masterDayMatch[2]);
+      const [master, businessSchedule] = await Promise.all([
+        repository.getServiceMaster(env.DB, masterId),
+        repository.getBusinessSchedule(env.DB),
+      ]);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_schedule_day_rejected" };
+      }
+      const current = effectiveMasterSchedule(master, businessSchedule);
+      const active = current.workDays.includes(day);
+      if (active && current.workDays.length === 1) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Нельзя выключить последний рабочий день"
+        );
+        return { handled: true, action: "master_schedule_day_rejected" };
+      }
+      const workDays = active
+        ? current.workDays.filter((value) => value !== day)
+        : [...current.workDays, day].sort((a, b) => a - b);
+      const updated = await repository.updateServiceMasterSchedule(
+        env.DB,
+        masterId,
+        { workDays, slotTimes: master.slotTimes }
+      );
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        active ? "День выключен" : "День включён"
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatMasterSchedule(updated, businessSchedule),
+        { reply_markup: masterScheduleMenu(updated, businessSchedule) }
+      );
+      return {
+        handled: true,
+        action: "master_schedule_day_updated",
+        masterId,
+        workDays,
+      };
+    }
+
+    if (masterTimesMatch) {
+      const masterId = Number(masterTimesMatch[1]);
+      const master = await repository.getServiceMaster(env.DB, masterId);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_schedule_times_rejected" };
+      }
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id || callbackChatId,
+        "awaiting_master_schedule_times",
+        { masterId },
+        15
+      );
+      await answerCallback(telegramApi, callback.id, "Введите время приёма");
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `🕐 Введите время приёма мастера ${master.name}.`,
+          "Разделяйте интервалы пробелами.",
+          "Например: 09:00 11:00 13:00 15:00 17:00",
+        ].join("\n"),
+        scheduleTimesMenu
+      );
+      return { handled: true, action: "master_schedule_times_started", masterId };
+    }
+
+    if (masterResetScheduleMatch) {
+      const masterId = Number(masterResetScheduleMatch[1]);
+      const updated = await repository.updateServiceMasterSchedule(
+        env.DB,
+        masterId,
+        { workDays: null, slotTimes: null }
+      );
+      if (!updated) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_schedule_reset_rejected" };
+      }
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      await answerCallback(telegramApi, callback.id, "Общее расписание включено");
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatMasterSchedule(updated, businessSchedule),
+        { reply_markup: masterScheduleMenu(updated, businessSchedule) }
+      );
+      return { handled: true, action: "master_schedule_reset", masterId };
+    }
+
     if (requestMasterMatch) {
       const requestId = Number(requestMasterMatch[1]);
       const masters = await repository.listServiceMasters(env.DB, true);
@@ -1005,6 +1258,31 @@ export async function handleTelegramUpdate(
     if (requestMasterAssignMatch) {
       const requestId = Number(requestMasterAssignMatch[1]);
       const masterId = Number(requestMasterAssignMatch[2]);
+      const [master, requestDetails, businessSchedule] = await Promise.all([
+        repository.getServiceMaster(env.DB, masterId),
+        repository.getRequestSchedulingDetails(env.DB, requestId),
+        repository.getBusinessSchedule(env.DB),
+      ]);
+      if (
+        !master ||
+        (requestDetails?.scheduled_at &&
+          !scheduleAllowsDateTime(
+            requestDetails.scheduled_at,
+            effectiveMasterSchedule(master, businessSchedule)
+          ))
+      ) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Визит не входит в график мастера"
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          "Сначала выберите другого мастера или перенесите визит на время из его рабочего графика."
+        );
+        return { handled: true, action: "request_master_schedule_rejected", requestId };
+      }
       const assigned = await repository.assignRequestMaster(
         env.DB,
         requestId,
@@ -1166,7 +1444,10 @@ export async function handleTelegramUpdate(
         requestId
       );
       const slots = filterAvailableVisitSlots(
-        buildVisitSlots(currentTime, businessSchedule),
+        buildVisitSlots(
+          currentTime,
+          effectiveMasterSchedule(requestDetails, businessSchedule)
+        ),
         bookings,
         requestDetails?.duration_minutes || 60,
         businessSchedule.postCount || 2,
@@ -1234,6 +1515,25 @@ export async function handleTelegramUpdate(
       const scheduledAt = new Date(
         Number(slotMatch[2]) * 60_000
       ).toISOString();
+      const requestDetails = await repository.getRequestSchedulingDetails(
+        env.DB,
+        requestId
+      );
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      if (
+        requestDetails?.assigned_master_id &&
+        !scheduleAllowsDateTime(
+          scheduledAt,
+          effectiveMasterSchedule(requestDetails, businessSchedule)
+        )
+      ) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Это время больше недоступно у мастера"
+        );
+        return { handled: true, action: "appointment_slot_master_unavailable" };
+      }
       const serviceRequest = await repository.scheduleServiceRequest(
         env.DB,
         requestId,
@@ -1575,6 +1875,8 @@ export async function handleTelegramUpdate(
             ? "Изменение количества постов отменено."
           : currentState?.step === "awaiting_master_name"
             ? "Добавление мастера отменено."
+          : currentState?.step === "awaiting_master_schedule_times"
+            ? "Изменение расписания мастера отменено."
           : currentState?.step?.startsWith("awaiting_appointment_cancel_")
             ? "Отмена визита прервана. Запись сохранена."
           : "Создание заявки отменено.",
@@ -1672,6 +1974,51 @@ export async function handleTelegramUpdate(
         { reply_markup: masterDirectoryMenu(masters) }
       );
       return { handled: true, action: "master_created", masterId: master.id };
+    }
+
+    if (scheduleState?.step === "awaiting_master_schedule_times") {
+      const validation = parseScheduleTimes(command.text);
+      if (!validation.ok) {
+        await send(
+          telegramApi,
+          chatId,
+          validation.message,
+          scheduleTimesMenu
+        );
+        return { handled: true, action: "master_schedule_times_invalid" };
+      }
+      const masterId = Number(scheduleState.payload?.masterId);
+      const master = await repository.getServiceMaster(env.DB, masterId);
+      if (!master) {
+        await repository.clearConversationState(env.DB, message.from.id);
+        await send(telegramApi, chatId, "Мастер не найден.", userMenu);
+        return { handled: true, action: "master_schedule_times_rejected" };
+      }
+      const updated = await repository.updateServiceMasterSchedule(
+        env.DB,
+        masterId,
+        { workDays: master.workDays, slotTimes: validation.value }
+      );
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      await repository.clearConversationState(env.DB, message.from.id);
+      await send(
+        telegramApi,
+        chatId,
+        `✅ Время приёма мастера ${updated.name} обновлено.`,
+        userMenu
+      );
+      await send(
+        telegramApi,
+        chatId,
+        formatMasterSchedule(updated, businessSchedule),
+        { reply_markup: masterScheduleMenu(updated, businessSchedule) }
+      );
+      return {
+        handled: true,
+        action: "master_schedule_times_updated",
+        masterId,
+        slotTimes: validation.value,
+      };
     }
 
     if (scheduleState?.step === "awaiting_business_schedule_times") {
@@ -1794,6 +2141,26 @@ export async function handleTelegramUpdate(
       }
 
       const requestId = Number(scheduleState.payload?.requestId);
+      const requestDetails = await repository.getRequestSchedulingDetails(
+        env.DB,
+        requestId
+      );
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      if (
+        requestDetails?.assigned_master_id &&
+        !scheduleAllowsDateTime(
+          validation.value,
+          effectiveMasterSchedule(requestDetails, businessSchedule)
+        )
+      ) {
+        await send(
+          telegramApi,
+          chatId,
+          "У назначенного мастера в это время нет приёма. Выберите время из его графика или сначала смените мастера.",
+          scheduleMenu
+        );
+        return { handled: true, action: "schedule_datetime_master_unavailable" };
+      }
       const serviceRequest = await repository.scheduleServiceRequest(
         env.DB,
         requestId,

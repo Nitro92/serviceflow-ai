@@ -36,10 +36,30 @@ export async function getActiveService(db, serviceId) {
     .first();
 }
 
+function parseNullableJsonArray(value) {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeServiceMaster(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    workDays: parseNullableJsonArray(row.work_days_json),
+    slotTimes: parseNullableJsonArray(row.slot_times_json),
+  };
+}
+
 export async function listServiceMasters(db, activeOnly = false) {
   const result = await db
     .prepare(
-      `SELECT id, name, telegram_user_id, is_active
+      `SELECT id, name, telegram_user_id, is_active,
+              work_days_json, slot_times_json
        FROM service_masters
        WHERE (? = 0 OR is_active = 1)
        ORDER BY is_active DESC, name, id`
@@ -47,7 +67,20 @@ export async function listServiceMasters(db, activeOnly = false) {
     .bind(activeOnly ? 1 : 0)
     .all();
 
-  return result.results || [];
+  return (result.results || []).map(normalizeServiceMaster);
+}
+
+export async function getServiceMaster(db, masterId) {
+  const row = await db
+    .prepare(
+      `SELECT id, name, telegram_user_id, is_active,
+              work_days_json, slot_times_json
+       FROM service_masters
+       WHERE id = ?`
+    )
+    .bind(masterId)
+    .first();
+  return normalizeServiceMaster(row);
 }
 
 export async function createServiceMaster(db, name) {
@@ -62,11 +95,13 @@ export async function createServiceMaster(db, name) {
 
   return db
     .prepare(
-      `SELECT id, name, telegram_user_id, is_active
+      `SELECT id, name, telegram_user_id, is_active,
+              work_days_json, slot_times_json
        FROM service_masters WHERE id = ?`
     )
     .bind(Number(result.meta?.last_row_id))
-    .first();
+    .first()
+    .then(normalizeServiceMaster);
 }
 
 export async function toggleServiceMaster(db, masterId) {
@@ -83,11 +118,37 @@ export async function toggleServiceMaster(db, masterId) {
   if (Number(result.meta?.changes || 0) === 0) return null;
   return db
     .prepare(
-      `SELECT id, name, telegram_user_id, is_active
+      `SELECT id, name, telegram_user_id, is_active,
+              work_days_json, slot_times_json
        FROM service_masters WHERE id = ?`
     )
     .bind(masterId)
-    .first();
+    .first()
+    .then(normalizeServiceMaster);
+}
+
+export async function updateServiceMasterSchedule(
+  db,
+  masterId,
+  { workDays = null, slotTimes = null }
+) {
+  const result = await db
+    .prepare(
+      `UPDATE service_masters
+       SET work_days_json = ?,
+           slot_times_json = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`
+    )
+    .bind(
+      Array.isArray(workDays) ? JSON.stringify(workDays) : null,
+      Array.isArray(slotTimes) ? JSON.stringify(slotTimes) : null,
+      masterId
+    )
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+  return getServiceMaster(db, masterId);
 }
 
 export async function assignRequestMaster(db, requestId, masterId) {
@@ -244,8 +305,11 @@ export async function createServiceRequest(
 export async function getRequestSchedulingDetails(db, requestId) {
   return db
     .prepare(
-      `SELECT r.id, r.service_id, r.assigned_master_id,
-              m.name AS master_name, s.name AS service_name,
+      `SELECT r.id, r.service_id, r.assigned_master_id, r.scheduled_at,
+              m.name AS master_name,
+              m.work_days_json AS master_work_days_json,
+              m.slot_times_json AS master_slot_times_json,
+              s.name AS service_name,
               COALESCE(s.duration_minutes, 60) AS duration_minutes
        FROM service_requests r
        LEFT JOIN services s ON s.id = r.service_id
@@ -438,6 +502,8 @@ export async function getCustomerScheduledRequest(
                 AS scheduled_duration_minutes,
               r.service_post, r.customer_confirmed_at,
               r.assigned_master_id, m.name AS master_name,
+              m.work_days_json AS master_work_days_json,
+              m.slot_times_json AS master_slot_times_json,
               s.name AS service_name
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id

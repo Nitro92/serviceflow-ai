@@ -35,6 +35,18 @@ function createDependencies() {
     async createServiceMaster(db, name) {
       return { id: 1, name, is_active: 1 };
     },
+    async getServiceMaster() {
+      return { id: 7, name: "Алексей", is_active: 1, workDays: null, slotTimes: null };
+    },
+    async updateServiceMasterSchedule(db, masterId, schedule) {
+      return {
+        id: masterId,
+        name: "Алексей",
+        is_active: 1,
+        workDays: schedule.workDays,
+        slotTimes: schedule.slotTimes,
+      };
+    },
     async toggleServiceMaster() {
       return null;
     },
@@ -546,8 +558,94 @@ test("admin can open master directory", async () => {
   assert.equal(
     dependencies.messages[0].options.reply_markup.inline_keyboard[0][0]
       .callback_data,
+    "master:7:settings"
+  );
+  assert.equal(
+    dependencies.messages[0].options.reply_markup.inline_keyboard[0][1]
+      .callback_data,
     "master:7:toggle"
   );
+});
+
+test("admin can open a master schedule inherited from the business", async () => {
+  const dependencies = createDependencies();
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-settings",
+        data: "master:7:settings",
+        from: { id: 999 },
+        message: { message_id: 13, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_settings");
+  assert.match(dependencies.messages[1].text, /общий автосервиса/);
+  assert.match(dependencies.messages[1].text, /10:00, 12:00, 14:00, 16:00/);
+});
+
+test("admin can disable a working day for one master", async () => {
+  const dependencies = createDependencies();
+  let savedSchedule;
+  dependencies.repository.updateServiceMasterSchedule = async (
+    db,
+    masterId,
+    schedule
+  ) => {
+    savedSchedule = schedule;
+    return { id: masterId, name: "Алексей", is_active: 1, ...schedule };
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-day",
+        data: "master:7:day:6",
+        from: { id: 999 },
+        message: { message_id: 14, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_schedule_day_updated");
+  assert.deepEqual(savedSchedule.workDays, [1, 2, 3, 4, 5]);
+  assert.match(dependencies.messages[1].text, /индивидуальный/);
+});
+
+test("admin can set personal appointment times for a master", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_master_schedule_times",
+    payload: { masterId: 7 },
+  });
+  let savedSchedule;
+  dependencies.repository.updateServiceMasterSchedule = async (
+    db,
+    masterId,
+    schedule
+  ) => {
+    savedSchedule = schedule;
+    return { id: masterId, name: "Алексей", is_active: 1, ...schedule };
+  };
+  const update = createUpdate("09:00 13:00 17:00");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_schedule_times_updated");
+  assert.deepEqual(savedSchedule.slotTimes, ["09:00", "13:00", "17:00"]);
+  assert.match(dependencies.messages[1].text, /09:00, 13:00, 17:00/);
 });
 
 test("admin can assign a master to a request", async () => {
@@ -1024,6 +1122,11 @@ test("customer cannot reschedule inside the notice period", async () => {
 test("customer can move a visit to a free slot", async () => {
   const dependencies = createDependencies();
   dependencies.now = () => new Date("2026-12-19T10:00:00.000Z");
+  dependencies.repository.getCustomerScheduledRequest = async () => ({
+    id: 42,
+    scheduled_at: "2026-12-21T07:00:00.000Z",
+    assigned_master_id: null,
+  });
   const epochMinutes = Math.floor(
     new Date("2026-12-22T08:00:00.000Z").getTime() / 60_000
   );
