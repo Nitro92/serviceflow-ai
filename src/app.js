@@ -37,16 +37,21 @@ import {
   getServiceMaster,
   getRequestSchedulingDetails,
   isMasterAbsentOnDate,
+  isMasterEligibleForService,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
   listBookedAppointments,
+  listEligibleServiceMasters,
   listMasterAbsences,
+  listMasterActiveRequestsForService,
   listMasterAppointmentsInRange,
+  listMasterServices,
   listServiceMasters,
   scheduleServiceRequest,
   rescheduleCustomerAppointment,
   setConversationState,
+  setMasterService,
   toggleServiceMaster,
   updateServiceMasterSchedule,
   updateBusinessSchedule,
@@ -76,16 +81,21 @@ const defaultRepository = {
   getServiceMaster,
   getRequestSchedulingDetails,
   isMasterAbsentOnDate,
+  isMasterEligibleForService,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
   listBookedAppointments,
+  listEligibleServiceMasters,
   listMasterAbsences,
+  listMasterActiveRequestsForService,
   listMasterAppointmentsInRange,
+  listMasterServices,
   listServiceMasters,
   scheduleServiceRequest,
   rescheduleCustomerAppointment,
   setConversationState,
+  setMasterService,
   toggleServiceMaster,
   updateServiceMasterSchedule,
   updateBusinessSchedule,
@@ -247,6 +257,36 @@ function requestMasterMenu(requestId, masters) {
       },
     ]),
   };
+}
+
+function masterServicesMenu(masterId, services) {
+  return {
+    inline_keyboard: [
+      ...services.map((service) => {
+        const selected = Number(service.selected) === 1;
+        return [{
+          text: `${selected ? "✅" : "▫️"} ${service.name}`,
+          callback_data:
+            `master:${masterId}:service:${service.id}:${selected ? "remove" : "add"}`,
+        }];
+      }),
+      [{ text: "↩️ К настройкам мастера", callback_data: `master:${masterId}:settings` }],
+    ],
+  };
+}
+
+function formatMasterServices(master, services) {
+  const selected = services.filter((service) => Number(service.selected) === 1);
+  return [
+    `🔧 Специализация мастера ${master.name}`,
+    "",
+    selected.length
+      ? `Выполняет услуг: ${selected.length} из ${services.length}.`
+      : "⚠️ Мастер пока не выполняет ни одной услуги.",
+    "",
+    "Нажмите на услугу, чтобы включить или выключить её.",
+    "Мастер будет доступен для назначения только по отмеченным услугам.",
+  ].join("\n");
 }
 
 function formatMasterDirectory(masters) {
@@ -485,6 +525,10 @@ function masterScheduleMenu(master, businessSchedule) {
         callback_data: `master:${master.id}:absences`,
       }],
       [{
+        text: "🔧 Специализация",
+        callback_data: `master:${master.id}:services`,
+      }],
+      [{
         text: "↩️ Использовать общее расписание",
         callback_data: `master:${master.id}:reset_schedule`,
       }],
@@ -696,6 +740,12 @@ export async function handleTelegramUpdate(
     );
     const masterAbsenceDeleteMatch = callbackData.match(
       /^master:(\d+):absence_delete:(\d+)$/
+    );
+    const masterServicesMatch = callbackData.match(
+      /^master:(\d+):services$/
+    );
+    const masterServiceToggleMatch = callbackData.match(
+      /^master:(\d+):service:(\d+):(add|remove)$/
     );
     const requestMasterMatch = callbackData.match(
       /^request:(\d+):master$/
@@ -1024,6 +1074,27 @@ export async function handleTelegramUpdate(
         return { handled: true, action: "appointment_reschedule_rejected" };
       }
 
+      const masterEligible = serviceRequest.assigned_master_id
+        ? await repository.isMasterEligibleForService(
+            env.DB,
+            serviceRequest.assigned_master_id,
+            serviceRequest.service_id ?? null
+          )
+        : true;
+      if (!masterEligible) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Перенос недоступен: требуется смена мастера"
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          "Назначенный мастер больше не выполняет эту услугу. Свяжитесь с администратором."
+        );
+        return { handled: true, action: "appointment_reschedule_service_rejected" };
+      }
+
 
       const businessSchedule = await repository.getBusinessSchedule(env.DB);
       const changeNoticeHours = businessChangeNoticeHours(businessSchedule);
@@ -1150,9 +1221,18 @@ export async function handleTelegramUpdate(
             moscowDateKey(scheduledAt)
           )
         : false;
+      const masterEligible = currentRequest.assigned_master_id
+        ? await repository.isMasterEligibleForService(
+            env.DB,
+            currentRequest.assigned_master_id,
+            currentRequest.service_id ?? null
+          )
+        : true;
       if (
         currentRequest.assigned_master_id &&
-        (!scheduleAllowsDateTime(scheduledAt, masterSchedule) || masterAbsent)
+        (!masterEligible ||
+          !scheduleAllowsDateTime(scheduledAt, masterSchedule) ||
+          masterAbsent)
       ) {
         await answerCallback(
           telegramApi,
@@ -1244,6 +1324,8 @@ export async function handleTelegramUpdate(
         !masterAbsenceAddMatch &&
         !masterAbsenceTypeMatch &&
         !masterAbsenceDeleteMatch &&
+        !masterServicesMatch &&
+        !masterServiceToggleMatch &&
         !requestMasterMatch &&
         !requestMasterAssignMatch) ||
       !env.ADMIN_CHAT_ID ||
@@ -1493,6 +1575,98 @@ export async function handleTelegramUpdate(
       return { handled: true, action: "master_absence_deleted", masterId, absenceId };
     }
 
+    if (masterServicesMatch) {
+      const masterId = Number(masterServicesMatch[1]);
+      const [master, services] = await Promise.all([
+        repository.getServiceMaster(env.DB, masterId),
+        repository.listMasterServices(env.DB, masterId),
+      ]);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_services_rejected" };
+      }
+      await answerCallback(telegramApi, callback.id, "Специализация мастера");
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatMasterServices(master, services),
+        { reply_markup: masterServicesMenu(masterId, services) }
+      );
+      return { handled: true, action: "master_services", masterId };
+    }
+
+    if (masterServiceToggleMatch) {
+      const masterId = Number(masterServiceToggleMatch[1]);
+      const serviceId = Number(masterServiceToggleMatch[2]);
+      const selected = masterServiceToggleMatch[3] === "add";
+      const [master, currentServices] = await Promise.all([
+        repository.getServiceMaster(env.DB, masterId),
+        repository.listMasterServices(env.DB, masterId),
+      ]);
+      const service = currentServices.find((item) => Number(item.id) === serviceId);
+      if (!master || !service) {
+        await answerCallback(telegramApi, callback.id, "Мастер или услуга не найдены");
+        return { handled: true, action: "master_service_toggle_rejected" };
+      }
+
+      if (!selected && Number(service.selected) === 1) {
+        const activeRequests = await repository.listMasterActiveRequestsForService(
+          env.DB,
+          masterId,
+          serviceId
+        );
+        if (activeRequests.length) {
+          const requestIds = activeRequests.map((item) => `#${item.id}`).join(", ");
+          await answerCallback(
+            telegramApi,
+            callback.id,
+            "У мастера есть активные заявки по этой услуге"
+          );
+          await send(
+            telegramApi,
+            callbackChatId,
+            `Сначала смените мастера в заявках ${requestIds}, затем выключите услугу «${service.name}».`
+          );
+          return {
+            handled: true,
+            action: "master_service_in_use",
+            masterId,
+            serviceId,
+          };
+        }
+      }
+
+      const updated = await repository.setMasterService(
+        env.DB,
+        masterId,
+        serviceId,
+        selected
+      );
+      if (!updated) {
+        await answerCallback(telegramApi, callback.id, "Не удалось изменить услугу");
+        return { handled: true, action: "master_service_toggle_rejected" };
+      }
+      const services = await repository.listMasterServices(env.DB, masterId);
+      await answerCallback(
+        telegramApi,
+        callback.id,
+        selected ? "Услуга добавлена" : "Услуга выключена"
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatMasterServices(master, services),
+        { reply_markup: masterServicesMenu(masterId, services) }
+      );
+      return {
+        handled: true,
+        action: "master_service_updated",
+        masterId,
+        serviceId,
+        selected,
+      };
+    }
+
     if (masterResetScheduleMatch) {
       const masterId = Number(masterResetScheduleMatch[1]);
       const updated = await repository.updateServiceMasterSchedule(
@@ -1517,13 +1691,26 @@ export async function handleTelegramUpdate(
 
     if (requestMasterMatch) {
       const requestId = Number(requestMasterMatch[1]);
-      const masters = await repository.listServiceMasters(env.DB, true);
+      const requestDetails = await repository.getRequestSchedulingDetails(
+        env.DB,
+        requestId
+      );
+      if (!requestDetails) {
+        await answerCallback(telegramApi, callback.id, "Заявка не найдена");
+        return { handled: true, action: "request_master_rejected", requestId };
+      }
+      const masters = await repository.listEligibleServiceMasters(
+        env.DB,
+        requestDetails.service_id ?? null
+      );
       if (!masters.length) {
-        await answerCallback(telegramApi, callback.id, "Нет активных мастеров");
+        await answerCallback(telegramApi, callback.id, "Нет подходящих мастеров");
         await send(
           telegramApi,
           callbackChatId,
-          "Сначала добавьте и включите мастера в разделе «👨‍🔧 Мастера»."
+          requestDetails.service_id
+            ? `Для услуги «${requestDetails.service_name}» нет активного мастера. Добавьте услугу в специализацию мастера.`
+            : "Сначала добавьте и включите мастера в разделе «👨‍🔧 Мастера»."
         );
         return { handled: true, action: "request_master_empty", requestId };
       }
@@ -1545,6 +1732,26 @@ export async function handleTelegramUpdate(
         repository.getRequestSchedulingDetails(env.DB, requestId),
         repository.getBusinessSchedule(env.DB),
       ]);
+      const masterEligible = master && requestDetails
+        ? await repository.isMasterEligibleForService(
+            env.DB,
+            masterId,
+            requestDetails.service_id ?? null
+          )
+        : false;
+      if (!masterEligible) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Мастер не выполняет эту услугу"
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          "Выберите мастера, у которого эта услуга включена в специализации."
+        );
+        return { handled: true, action: "request_master_service_rejected", requestId };
+      }
       const masterAbsent = requestDetails?.scheduled_at && master
         ? await repository.isMasterAbsentOnDate(
             env.DB,
@@ -1732,6 +1939,26 @@ export async function handleTelegramUpdate(
         env.DB,
         requestId
       );
+      const masterEligible = requestDetails?.assigned_master_id
+        ? await repository.isMasterEligibleForService(
+            env.DB,
+            requestDetails.assigned_master_id,
+            requestDetails.service_id ?? null
+          )
+        : true;
+      if (!masterEligible) {
+        await answerCallback(
+          telegramApi,
+          callback.id,
+          "Назначенный мастер не выполняет эту услугу"
+        );
+        await send(
+          telegramApi,
+          callbackChatId,
+          "Сначала смените мастера или добавьте услугу в его специализацию."
+        );
+        return { handled: true, action: "appointment_slots_service_rejected" };
+      }
       const masterAbsences = requestDetails?.assigned_master_id
         ? await repository.listMasterAbsences(
             env.DB,
@@ -1826,9 +2053,17 @@ export async function handleTelegramUpdate(
             moscowDateKey(scheduledAt)
           )
         : false;
+      const masterEligible = requestDetails?.assigned_master_id
+        ? await repository.isMasterEligibleForService(
+            env.DB,
+            requestDetails.assigned_master_id,
+            requestDetails.service_id ?? null
+          )
+        : true;
       if (
         requestDetails?.assigned_master_id &&
-        (!scheduleAllowsDateTime(
+        (!masterEligible ||
+          !scheduleAllowsDateTime(
             scheduledAt,
             effectiveMasterSchedule(requestDetails, businessSchedule)
           ) || masterAbsent)
@@ -2535,9 +2770,17 @@ export async function handleTelegramUpdate(
             moscowDateKey(validation.value)
           )
         : false;
+      const masterEligible = requestDetails?.assigned_master_id
+        ? await repository.isMasterEligibleForService(
+            env.DB,
+            requestDetails.assigned_master_id,
+            requestDetails.service_id ?? null
+          )
+        : true;
       if (
         requestDetails?.assigned_master_id &&
-        (!scheduleAllowsDateTime(
+        (!masterEligible ||
+          !scheduleAllowsDateTime(
             validation.value,
             effectiveMasterSchedule(requestDetails, businessSchedule)
           ) || masterAbsent)

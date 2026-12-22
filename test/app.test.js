@@ -32,6 +32,23 @@ function createDependencies() {
     async listServiceMasters() {
       return [];
     },
+    async listEligibleServiceMasters() {
+      return [];
+    },
+    async listMasterServices() {
+      return [
+        { id: 1, name: "Диагностика", selected: 1 },
+      ];
+    },
+    async listMasterActiveRequestsForService() {
+      return [];
+    },
+    async setMasterService(db, masterId, serviceId, selected) {
+      return { masterId, serviceId, selected };
+    },
+    async isMasterEligibleForService() {
+      return true;
+    },
     async createServiceMaster(db, name) {
       return { id: 1, name, is_active: 1 };
     },
@@ -643,6 +660,163 @@ test("admin can open a master schedule inherited from the business", async () =>
   assert.equal(result.action, "master_settings");
   assert.match(dependencies.messages[1].text, /общий автосервиса/);
   assert.match(dependencies.messages[1].text, /10:00, 12:00, 14:00, 16:00/);
+  const buttons = dependencies.messages[1].options.reply_markup.inline_keyboard.flat();
+  assert.equal(
+    buttons.some((button) => button.callback_data === "master:7:services"),
+    true
+  );
+});
+
+test("admin can open and update a master's services", async () => {
+  const dependencies = createDependencies();
+  let services = [
+    { id: 1, name: "Компьютерная диагностика", selected: 1 },
+    { id: 2, name: "Шиномонтаж", selected: 0 },
+  ];
+  dependencies.repository.listMasterServices = async () => services;
+  dependencies.repository.setMasterService = async (
+    db,
+    masterId,
+    serviceId,
+    selected
+  ) => {
+    services = services.map((service) =>
+      Number(service.id) === serviceId
+        ? { ...service, selected: selected ? 1 : 0 }
+        : service
+    );
+    return { masterId, serviceId, selected };
+  };
+
+  const opened = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-services",
+        data: "master:7:services",
+        from: { id: 999 },
+        message: { message_id: 14, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+  assert.equal(opened.action, "master_services");
+  assert.match(dependencies.messages[1].text, /1 из 2/);
+  assert.equal(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[1][0]
+      .callback_data,
+    "master:7:service:2:add"
+  );
+
+  const updated = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-service-add",
+        data: "master:7:service:2:add",
+        from: { id: 999 },
+        message: { message_id: 15, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+  assert.equal(updated.action, "master_service_updated");
+  assert.equal(updated.selected, true);
+  assert.match(dependencies.messages.at(-1).text, /2 из 2/);
+});
+
+test("admin cannot remove a service while the master has active requests", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.listMasterActiveRequestsForService = async () => [
+    { id: 42, scheduled_at: "2026-12-24T07:00:00.000Z" },
+  ];
+  let changed = false;
+  dependencies.repository.setMasterService = async () => {
+    changed = true;
+    return null;
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-service-remove",
+        data: "master:7:service:1:remove",
+        from: { id: 999 },
+        message: { message_id: 15, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_service_in_use");
+  assert.equal(changed, false);
+  assert.match(dependencies.messages.at(-1).text, /#42/);
+});
+
+test("admin sees only masters eligible for the request service", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getRequestSchedulingDetails = async () => ({
+    id: 42,
+    service_id: 1,
+    service_name: "Компьютерная диагностика",
+    scheduled_duration_minutes: 60,
+  });
+  dependencies.repository.listEligibleServiceMasters = async () => [
+    { id: 7, name: "Алексей", is_active: 1 },
+  ];
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-request-master",
+        data: "request:42:master",
+        from: { id: 999 },
+        message: { message_id: 15, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_master_selection");
+  assert.equal(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[0][0]
+      .callback_data,
+    "request:42:master:7"
+  );
+});
+
+test("stale master button cannot assign an ineligible master", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getRequestSchedulingDetails = async () => ({
+    id: 42,
+    service_id: 2,
+    service_name: "Шиномонтаж",
+    scheduled_duration_minutes: 60,
+  });
+  dependencies.repository.isMasterEligibleForService = async () => false;
+  let assigned = false;
+  dependencies.repository.assignRequestMaster = async () => {
+    assigned = true;
+    return null;
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-stale-master",
+        data: "request:42:master:7",
+        from: { id: 999 },
+        message: { message_id: 15, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "request_master_service_rejected");
+  assert.equal(assigned, false);
 });
 
 test("admin can disable a working day for one master", async () => {

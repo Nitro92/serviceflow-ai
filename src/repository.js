@@ -83,6 +83,127 @@ export async function getServiceMaster(db, masterId) {
   return normalizeServiceMaster(row);
 }
 
+export async function listMasterServices(db, masterId) {
+  const result = await db
+    .prepare(
+      `SELECT s.id, s.name, s.category, s.duration_minutes,
+              CASE WHEN ms.master_id IS NULL THEN 0 ELSE 1 END AS selected
+       FROM services s
+       LEFT JOIN master_services ms
+         ON ms.service_id = s.id AND ms.master_id = ?
+       WHERE s.is_active = 1
+       ORDER BY s.sort_order, s.id`
+    )
+    .bind(masterId)
+    .all();
+
+  return result.results || [];
+}
+
+export async function listEligibleServiceMasters(db, serviceId = null) {
+  const result = await db
+    .prepare(
+      `SELECT m.id, m.name, m.telegram_user_id, m.is_active,
+              m.work_days_json, m.slot_times_json
+       FROM service_masters m
+       WHERE m.is_active = 1
+         AND (
+           ? IS NULL
+           OR EXISTS (
+             SELECT 1
+             FROM master_services ms
+             WHERE ms.master_id = m.id AND ms.service_id = ?
+           )
+         )
+       ORDER BY m.name, m.id`
+    )
+    .bind(serviceId, serviceId)
+    .all();
+
+  return (result.results || []).map(normalizeServiceMaster);
+}
+
+export async function isMasterEligibleForService(db, masterId, serviceId = null) {
+  const row = await db
+    .prepare(
+      `SELECT m.id
+       FROM service_masters m
+       WHERE m.id = ?
+         AND m.is_active = 1
+         AND (
+           ? IS NULL
+           OR EXISTS (
+             SELECT 1
+             FROM master_services ms
+             WHERE ms.master_id = m.id AND ms.service_id = ?
+           )
+         )
+       LIMIT 1`
+    )
+    .bind(masterId, serviceId, serviceId)
+    .first();
+
+  return Boolean(row);
+}
+
+export async function setMasterService(
+  db,
+  masterId,
+  serviceId,
+  selected
+) {
+  const valid = await db
+    .prepare(
+      `SELECT 1
+       FROM service_masters m
+       JOIN services s ON s.id = ? AND s.is_active = 1
+       WHERE m.id = ?`
+    )
+    .bind(serviceId, masterId)
+    .first();
+  if (!valid) return null;
+
+  if (selected) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO master_services (master_id, service_id)
+         VALUES (?, ?)`
+      )
+      .bind(masterId, serviceId)
+      .run();
+  } else {
+    await db
+      .prepare(
+        `DELETE FROM master_services
+         WHERE master_id = ? AND service_id = ?`
+      )
+      .bind(masterId, serviceId)
+      .run();
+  }
+
+  return { masterId, serviceId, selected: Boolean(selected) };
+}
+
+export async function listMasterActiveRequestsForService(
+  db,
+  masterId,
+  serviceId
+) {
+  const result = await db
+    .prepare(
+      `SELECT id, scheduled_at
+       FROM service_requests
+       WHERE assigned_master_id = ?
+         AND service_id = ?
+         AND status IN ('accepted', 'in_progress')
+       ORDER BY scheduled_at, id`
+    )
+    .bind(masterId, serviceId)
+    .all();
+
+  return result.results || [];
+}
+
 export async function createServiceMaster(db, name) {
   const normalizedName = String(name || "").replace(/\s+/g, " ").trim();
   const result = await db
@@ -93,13 +214,22 @@ export async function createServiceMaster(db, name) {
     .bind(normalizedName)
     .run();
 
+  const masterId = Number(result.meta?.last_row_id);
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO master_services (master_id, service_id)
+       SELECT ?, id FROM services WHERE is_active = 1`
+    )
+    .bind(masterId)
+    .run();
+
   return db
     .prepare(
       `SELECT id, name, telegram_user_id, is_active,
               work_days_json, slot_times_json
        FROM service_masters WHERE id = ?`
     )
-    .bind(Number(result.meta?.last_row_id))
+    .bind(masterId)
     .first()
     .then(normalizeServiceMaster);
 }
@@ -275,6 +405,15 @@ export async function assignRequestMaster(db, requestId, masterId) {
            WHERE m.id = ? AND m.is_active = 1
          )
          AND (
+           service_id IS NULL
+           OR EXISTS (
+             SELECT 1
+             FROM master_services ms
+             WHERE ms.master_id = ?
+               AND ms.service_id = service_requests.service_id
+           )
+         )
+         AND (
            scheduled_at IS NULL
            OR NOT EXISTS (
              SELECT 1
@@ -300,7 +439,7 @@ export async function assignRequestMaster(db, requestId, masterId) {
            )
          )`
     )
-    .bind(masterId, requestId, masterId, masterId, masterId)
+    .bind(masterId, requestId, masterId, masterId, masterId, masterId)
     .run();
 
   if (Number(result.meta?.changes || 0) === 0) return null;
@@ -558,6 +697,16 @@ export async function scheduleServiceRequest(
        WHERE id = ?
          AND status = 'accepted'
          AND (
+           assigned_master_id IS NULL
+           OR service_id IS NULL
+           OR EXISTS (
+             SELECT 1
+             FROM master_services ms
+             WHERE ms.master_id = service_requests.assigned_master_id
+               AND ms.service_id = service_requests.service_id
+           )
+         )
+         AND (
            ? IS NULL
            OR NOT EXISTS (
              SELECT 1
@@ -632,7 +781,7 @@ export async function getCustomerScheduledRequest(
 ) {
   return db
     .prepare(
-      `SELECT r.id, r.scheduled_at, r.scheduled_end_at,
+      `SELECT r.id, r.service_id, r.scheduled_at, r.scheduled_end_at,
               COALESCE(r.scheduled_duration_minutes, s.duration_minutes, 60)
                 AS scheduled_duration_minutes,
               r.service_post, r.customer_confirmed_at,
@@ -753,6 +902,16 @@ export async function rescheduleCustomerAppointment(
        WHERE id = ?
          AND status = 'accepted'
          AND scheduled_at > ?
+         AND (
+           assigned_master_id IS NULL
+           OR service_id IS NULL
+           OR EXISTS (
+             SELECT 1
+             FROM master_services ms
+             WHERE ms.master_id = service_requests.assigned_master_id
+               AND ms.service_id = service_requests.service_id
+           )
+         )
          AND (
            ? IS NULL
            OR NOT EXISTS (
