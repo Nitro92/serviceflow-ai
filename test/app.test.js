@@ -47,6 +47,27 @@ function createDependencies() {
         slotTimes: schedule.slotTimes,
       };
     },
+    async listMasterAbsences() {
+      return [];
+    },
+    async createMasterAbsence(db, masterId, absenceType, startDate, endDate) {
+      return {
+        id: 9,
+        master_id: masterId,
+        absence_type: absenceType,
+        start_date: startDate,
+        end_date: endDate,
+      };
+    },
+    async deleteMasterAbsence() {
+      return true;
+    },
+    async isMasterAbsentOnDate() {
+      return false;
+    },
+    async listMasterAppointmentsInRange() {
+      return [];
+    },
     async toggleServiceMaster() {
       return null;
     },
@@ -513,6 +534,42 @@ test("admin sees free appointment slots", async () => {
   );
 });
 
+test("master absence removes that date from appointment slots", async () => {
+  const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-18T06:00:00.000Z");
+  dependencies.repository.getRequestSchedulingDetails = async () => ({
+    id: 42,
+    duration_minutes: 60,
+    assigned_master_id: 7,
+    workDays: [1, 2, 3, 4, 5, 6],
+    slotTimes: ["10:00", "12:00", "14:00", "16:00"],
+  });
+  dependencies.repository.listMasterAbsences = async () => [{
+    id: 9,
+    master_id: 7,
+    absence_type: "day_off",
+    start_date: "2026-12-19",
+    end_date: "2026-12-19",
+  }];
+
+  await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-absence-slots",
+        data: "request:42:schedule",
+        from: { id: 999 },
+        message: { message_id: 58, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  const buttons = dependencies.messages[1].options.reply_markup.inline_keyboard.flat();
+  assert.equal(buttons.some((button) => /19\.12/.test(button.text)), false);
+  assert.equal(buttons.some((button) => /21\.12/.test(button.text)), true);
+});
+
 test("admin can open business schedule", async () => {
   const dependencies = createDependencies();
   const update = createUpdate("⚙️ Расписание");
@@ -646,6 +703,81 @@ test("admin can set personal appointment times for a master", async () => {
   assert.equal(result.action, "master_schedule_times_updated");
   assert.deepEqual(savedSchedule.slotTimes, ["09:00", "13:00", "17:00"]);
   assert.match(dependencies.messages[1].text, /09:00, 13:00, 17:00/);
+});
+
+test("admin can view future master absences", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.listMasterAbsences = async () => [{
+    id: 9,
+    master_id: 7,
+    absence_type: "vacation",
+    start_date: "2026-12-25",
+    end_date: "2026-12-31",
+  }];
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-absences",
+        data: "master:7:absences",
+        from: { id: 999 },
+        message: { message_id: 16, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_absences");
+  assert.match(dependencies.messages[1].text, /Отпуск: 25\.12\.2026–31\.12\.2026/);
+  assert.match(
+    dependencies.messages[1].options.reply_markup.inline_keyboard[0][0].callback_data,
+    /absence_delete:9$/
+  );
+});
+
+test("admin can add a dated master absence", async () => {
+  const dependencies = createDependencies();
+  dependencies.now = () => new Date("2026-12-22T08:00:00.000Z");
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_master_absence_dates",
+    payload: { masterId: 7, absenceType: "vacation" },
+  });
+  let savedAbsence;
+  dependencies.repository.createMasterAbsence = async (
+    db,
+    masterId,
+    absenceType,
+    startDate,
+    endDate
+  ) => {
+    savedAbsence = { masterId, absenceType, startDate, endDate };
+    return {
+      id: 9,
+      master_id: masterId,
+      absence_type: absenceType,
+      start_date: startDate,
+      end_date: endDate,
+    };
+  };
+  const update = createUpdate("25.12.2026–31.12.2026");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_absence_created");
+  assert.deepEqual(savedAbsence, {
+    masterId: 7,
+    absenceType: "vacation",
+    startDate: "2026-12-25",
+    endDate: "2026-12-31",
+  });
+  assert.match(dependencies.messages[0].text, /25\.12\.2026–31\.12\.2026/);
 });
 
 test("admin can assign a master to a request", async () => {

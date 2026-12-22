@@ -26,18 +26,23 @@ import {
   assignRequestMaster,
   cancelCustomerAppointment,
   confirmCustomerAppointment,
+  createMasterAbsence,
   createServiceRequest,
   createServiceMaster,
+  deleteMasterAbsence,
   getActiveService,
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
   getServiceMaster,
   getRequestSchedulingDetails,
+  isMasterAbsentOnDate,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
   listBookedAppointments,
+  listMasterAbsences,
+  listMasterAppointmentsInRange,
   listServiceMasters,
   scheduleServiceRequest,
   rescheduleCustomerAppointment,
@@ -60,18 +65,23 @@ const defaultRepository = {
   assignRequestMaster,
   cancelCustomerAppointment,
   confirmCustomerAppointment,
+  createMasterAbsence,
   createServiceRequest,
   createServiceMaster,
+  deleteMasterAbsence,
   getActiveService,
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
   getServiceMaster,
   getRequestSchedulingDetails,
+  isMasterAbsentOnDate,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
   listBookedAppointments,
+  listMasterAbsences,
+  listMasterAppointmentsInRange,
   listServiceMasters,
   scheduleServiceRequest,
   rescheduleCustomerAppointment,
@@ -305,6 +315,143 @@ function scheduleAllowsDateTime(scheduledAt, schedule) {
   return schedule.workDays.includes(weekday) && schedule.slotTimes.includes(time);
 }
 
+function moscowDateKey(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Europe/Moscow",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    })
+      .formatToParts(date)
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, part.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function parseLocalDate(day, month, year) {
+  const numericDay = Number(day);
+  const numericMonth = Number(month);
+  const numericYear = Number(year);
+  const date = new Date(Date.UTC(numericYear, numericMonth - 1, numericDay));
+  if (
+    date.getUTCFullYear() !== numericYear ||
+    date.getUTCMonth() !== numericMonth - 1 ||
+    date.getUTCDate() !== numericDay
+  ) {
+    return null;
+  }
+  return `${String(numericYear).padStart(4, "0")}-${String(numericMonth).padStart(2, "0")}-${String(numericDay).padStart(2, "0")}`;
+}
+
+function parseMasterAbsenceDates(text, currentTime = new Date()) {
+  const match = String(text || "").trim().match(
+    /^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s*[-–—]\s*(\d{1,2})\.(\d{1,2})\.(\d{4}))?$/
+  );
+  if (!match) {
+    return {
+      ok: false,
+      message: "Введите одну дату или период: 25.12.2026 либо 25.12.2026–31.12.2026.",
+    };
+  }
+  const startDate = parseLocalDate(match[1], match[2], match[3]);
+  const endDate = match[4]
+    ? parseLocalDate(match[4], match[5], match[6])
+    : startDate;
+  if (!startDate || !endDate) {
+    return { ok: false, message: "Такой даты не существует." };
+  }
+  if (endDate < startDate) {
+    return { ok: false, message: "Конец периода не может быть раньше начала." };
+  }
+  const today = moscowDateKey(currentTime);
+  if (endDate < today) {
+    return { ok: false, message: "Нельзя добавить отсутствие, которое уже закончилось." };
+  }
+  const durationDays = Math.round(
+    (new Date(`${endDate}T00:00:00Z`) - new Date(`${startDate}T00:00:00Z`)) /
+      86_400_000
+  );
+  if (durationDays > 366) {
+    return { ok: false, message: "Период отсутствия не должен превышать 366 дней." };
+  }
+  return { ok: true, startDate, endDate };
+}
+
+function formatLocalDate(value) {
+  const [year, month, day] = String(value).split("-");
+  return year && month && day ? `${day}.${month}.${year}` : value;
+}
+
+function absenceTypeLabel(type) {
+  return {
+    day_off: "🚫 Выходной",
+    vacation: "🏖 Отпуск",
+    sick: "🤒 Больничный",
+  }[type] || "🚫 Отсутствие";
+}
+
+function dateRangeLabel(absence) {
+  const start = formatLocalDate(absence.start_date);
+  const end = formatLocalDate(absence.end_date);
+  return start === end ? start : `${start}–${end}`;
+}
+
+function filterSlotsByMasterAbsences(slots, absences = []) {
+  return slots.filter((slot) => {
+    const date = moscowDateKey(slot.value);
+    return !absences.some(
+      (absence) => absence.start_date <= date && absence.end_date >= date
+    );
+  });
+}
+
+function formatMasterAbsences(master, absences) {
+  if (!absences.length) {
+    return `📆 Отсутствия мастера ${master.name}\n\nБудущих выходных, отпусков и больничных нет.`;
+  }
+  return [
+    `📆 Отсутствия мастера ${master.name}`,
+    "",
+    ...absences.map(
+      (absence) => `${absenceTypeLabel(absence.absence_type)}: ${dateRangeLabel(absence)}`
+    ),
+  ].join("\n");
+}
+
+function masterAbsencesMenu(masterId, absences) {
+  return {
+    inline_keyboard: [
+      ...absences.map((absence) => [{
+        text: `🗑 ${absenceTypeLabel(absence.absence_type)} · ${dateRangeLabel(absence)}`,
+        callback_data: `master:${masterId}:absence_delete:${absence.id}`,
+      }]),
+      [{
+        text: "➕ Добавить отсутствие",
+        callback_data: `master:${masterId}:absence_add`,
+      }],
+      [{
+        text: "↩️ К графику мастера",
+        callback_data: `master:${masterId}:settings`,
+      }],
+    ],
+  };
+}
+
+function masterAbsenceTypeMenu(masterId) {
+  return {
+    inline_keyboard: [
+      [{ text: "🚫 Выходной", callback_data: `master:${masterId}:absence_type:day_off` }],
+      [{ text: "🏖 Отпуск", callback_data: `master:${masterId}:absence_type:vacation` }],
+      [{ text: "🤒 Больничный", callback_data: `master:${masterId}:absence_type:sick` }],
+      [{ text: "❌ Отмена", callback_data: `master:${masterId}:absences` }],
+    ],
+  };
+}
+
 function formatMasterSchedule(master, businessSchedule) {
   const schedule = effectiveMasterSchedule(master, businessSchedule);
   const labels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
@@ -332,6 +479,10 @@ function masterScheduleMenu(master, businessSchedule) {
       [{
         text: "🕐 Изменить время приёма",
         callback_data: `master:${master.id}:times`,
+      }],
+      [{
+        text: "📆 Выходные, отпуск, больничный",
+        callback_data: `master:${master.id}:absences`,
       }],
       [{
         text: "↩️ Использовать общее расписание",
@@ -533,6 +684,18 @@ export async function handleTelegramUpdate(
     const masterTimesMatch = callbackData.match(/^master:(\d+):times$/);
     const masterResetScheduleMatch = callbackData.match(
       /^master:(\d+):reset_schedule$/
+    );
+    const masterAbsencesMatch = callbackData.match(
+      /^master:(\d+):absences$/
+    );
+    const masterAbsenceAddMatch = callbackData.match(
+      /^master:(\d+):absence_add$/
+    );
+    const masterAbsenceTypeMatch = callbackData.match(
+      /^master:(\d+):absence_type:(day_off|vacation|sick)$/
+    );
+    const masterAbsenceDeleteMatch = callbackData.match(
+      /^master:(\d+):absence_delete:(\d+)$/
     );
     const requestMasterMatch = callbackData.match(
       /^request:(\d+):master$/
@@ -889,10 +1052,20 @@ export async function handleTelegramUpdate(
         env.DB,
         currentTime.toISOString()
       );
+      const masterAbsences = serviceRequest.assigned_master_id
+        ? await repository.listMasterAbsences(
+            env.DB,
+            serviceRequest.assigned_master_id,
+            moscowDateKey(currentTime)
+          )
+        : [];
       const slots = filterAvailableVisitSlots(
-        buildVisitSlots(
-          currentTime,
-          effectiveMasterSchedule(serviceRequest, businessSchedule)
+        filterSlotsByMasterAbsences(
+          buildVisitSlots(
+            currentTime,
+            effectiveMasterSchedule(serviceRequest, businessSchedule)
+          ),
+          masterAbsences
         ),
         bookings,
         serviceRequest.scheduled_duration_minutes || 60,
@@ -970,9 +1143,16 @@ export async function handleTelegramUpdate(
         currentRequest,
         businessSchedule
       );
+      const masterAbsent = currentRequest.assigned_master_id
+        ? await repository.isMasterAbsentOnDate(
+            env.DB,
+            currentRequest.assigned_master_id,
+            moscowDateKey(scheduledAt)
+          )
+        : false;
       if (
         currentRequest.assigned_master_id &&
-        !scheduleAllowsDateTime(scheduledAt, masterSchedule)
+        (!scheduleAllowsDateTime(scheduledAt, masterSchedule) || masterAbsent)
       ) {
         await answerCallback(
           telegramApi,
@@ -1060,6 +1240,10 @@ export async function handleTelegramUpdate(
         !masterDayMatch &&
         !masterTimesMatch &&
         !masterResetScheduleMatch &&
+        !masterAbsencesMatch &&
+        !masterAbsenceAddMatch &&
+        !masterAbsenceTypeMatch &&
+        !masterAbsenceDeleteMatch &&
         !requestMasterMatch &&
         !requestMasterAssignMatch) ||
       !env.ADMIN_CHAT_ID ||
@@ -1211,6 +1395,104 @@ export async function handleTelegramUpdate(
       return { handled: true, action: "master_schedule_times_started", masterId };
     }
 
+    if (masterAbsencesMatch) {
+      const masterId = Number(masterAbsencesMatch[1]);
+      const [master, absences] = await Promise.all([
+        repository.getServiceMaster(env.DB, masterId),
+        repository.listMasterAbsences(env.DB, masterId, moscowDateKey(now())),
+      ]);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_absences_rejected" };
+      }
+      await answerCallback(telegramApi, callback.id, "Отсутствия мастера");
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatMasterAbsences(master, absences),
+        { reply_markup: masterAbsencesMenu(masterId, absences) }
+      );
+      return { handled: true, action: "master_absences", masterId };
+    }
+
+    if (masterAbsenceAddMatch) {
+      const masterId = Number(masterAbsenceAddMatch[1]);
+      const master = await repository.getServiceMaster(env.DB, masterId);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_absence_add_rejected" };
+      }
+      await answerCallback(telegramApi, callback.id, "Выберите причину");
+      await send(
+        telegramApi,
+        callbackChatId,
+        `Выберите тип отсутствия мастера ${master.name}.`,
+        { reply_markup: masterAbsenceTypeMenu(masterId) }
+      );
+      return { handled: true, action: "master_absence_type_requested", masterId };
+    }
+
+    if (masterAbsenceTypeMatch) {
+      const masterId = Number(masterAbsenceTypeMatch[1]);
+      const absenceType = masterAbsenceTypeMatch[2];
+      const master = await repository.getServiceMaster(env.DB, masterId);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_absence_type_rejected" };
+      }
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id || callbackChatId,
+        "awaiting_master_absence_dates",
+        { masterId, absenceType },
+        15
+      );
+      await answerCallback(telegramApi, callback.id, "Введите дату или период");
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `${absenceTypeLabel(absenceType)} — мастер ${master.name}.`,
+          "Введите одну дату или период по Москве.",
+          "Например: 25.12.2026",
+          "Или: 25.12.2026–31.12.2026",
+        ].join("\n"),
+        { reply_markup: { keyboard: [[{ text: BUTTONS.cancel }]], resize_keyboard: true } }
+      );
+      return {
+        handled: true,
+        action: "master_absence_dates_requested",
+        masterId,
+        absenceType,
+      };
+    }
+
+    if (masterAbsenceDeleteMatch) {
+      const masterId = Number(masterAbsenceDeleteMatch[1]);
+      const absenceId = Number(masterAbsenceDeleteMatch[2]);
+      const deleted = await repository.deleteMasterAbsence(
+        env.DB,
+        masterId,
+        absenceId
+      );
+      if (!deleted) {
+        await answerCallback(telegramApi, callback.id, "Запись уже удалена");
+        return { handled: true, action: "master_absence_delete_rejected" };
+      }
+      const [master, absences] = await Promise.all([
+        repository.getServiceMaster(env.DB, masterId),
+        repository.listMasterAbsences(env.DB, masterId, moscowDateKey(now())),
+      ]);
+      await answerCallback(telegramApi, callback.id, "Отсутствие удалено");
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatMasterAbsences(master, absences),
+        { reply_markup: masterAbsencesMenu(masterId, absences) }
+      );
+      return { handled: true, action: "master_absence_deleted", masterId, absenceId };
+    }
+
     if (masterResetScheduleMatch) {
       const masterId = Number(masterResetScheduleMatch[1]);
       const updated = await repository.updateServiceMasterSchedule(
@@ -1263,13 +1545,20 @@ export async function handleTelegramUpdate(
         repository.getRequestSchedulingDetails(env.DB, requestId),
         repository.getBusinessSchedule(env.DB),
       ]);
+      const masterAbsent = requestDetails?.scheduled_at && master
+        ? await repository.isMasterAbsentOnDate(
+            env.DB,
+            masterId,
+            moscowDateKey(requestDetails.scheduled_at)
+          )
+        : false;
       if (
         !master ||
         (requestDetails?.scheduled_at &&
-          !scheduleAllowsDateTime(
-            requestDetails.scheduled_at,
-            effectiveMasterSchedule(master, businessSchedule)
-          ))
+          (!scheduleAllowsDateTime(
+              requestDetails.scheduled_at,
+              effectiveMasterSchedule(master, businessSchedule)
+            ) || masterAbsent))
       ) {
         await answerCallback(
           telegramApi,
@@ -1443,10 +1732,20 @@ export async function handleTelegramUpdate(
         env.DB,
         requestId
       );
+      const masterAbsences = requestDetails?.assigned_master_id
+        ? await repository.listMasterAbsences(
+            env.DB,
+            requestDetails.assigned_master_id,
+            moscowDateKey(currentTime)
+          )
+        : [];
       const slots = filterAvailableVisitSlots(
-        buildVisitSlots(
-          currentTime,
-          effectiveMasterSchedule(requestDetails, businessSchedule)
+        filterSlotsByMasterAbsences(
+          buildVisitSlots(
+            currentTime,
+            effectiveMasterSchedule(requestDetails, businessSchedule)
+          ),
+          masterAbsences
         ),
         bookings,
         requestDetails?.duration_minutes || 60,
@@ -1520,12 +1819,19 @@ export async function handleTelegramUpdate(
         requestId
       );
       const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const masterAbsent = requestDetails?.assigned_master_id
+        ? await repository.isMasterAbsentOnDate(
+            env.DB,
+            requestDetails.assigned_master_id,
+            moscowDateKey(scheduledAt)
+          )
+        : false;
       if (
         requestDetails?.assigned_master_id &&
-        !scheduleAllowsDateTime(
-          scheduledAt,
-          effectiveMasterSchedule(requestDetails, businessSchedule)
-        )
+        (!scheduleAllowsDateTime(
+            scheduledAt,
+            effectiveMasterSchedule(requestDetails, businessSchedule)
+          ) || masterAbsent)
       ) {
         await answerCallback(
           telegramApi,
@@ -1877,6 +2183,8 @@ export async function handleTelegramUpdate(
             ? "Добавление мастера отменено."
           : currentState?.step === "awaiting_master_schedule_times"
             ? "Изменение расписания мастера отменено."
+          : currentState?.step === "awaiting_master_absence_dates"
+            ? "Добавление отсутствия мастера отменено."
           : currentState?.step?.startsWith("awaiting_appointment_cancel_")
             ? "Отмена визита прервана. Запись сохранена."
           : "Создание заявки отменено.",
@@ -2021,6 +2329,80 @@ export async function handleTelegramUpdate(
       };
     }
 
+    if (scheduleState?.step === "awaiting_master_absence_dates") {
+      const validation = parseMasterAbsenceDates(command.text, now());
+      if (!validation.ok) {
+        await send(
+          telegramApi,
+          chatId,
+          validation.message,
+          { reply_markup: { keyboard: [[{ text: BUTTONS.cancel }]], resize_keyboard: true } }
+        );
+        return { handled: true, action: "master_absence_dates_invalid" };
+      }
+      const masterId = Number(scheduleState.payload?.masterId);
+      const absenceType = scheduleState.payload?.absenceType;
+      const master = await repository.getServiceMaster(env.DB, masterId);
+      if (!master || !["day_off", "vacation", "sick"].includes(absenceType)) {
+        await repository.clearConversationState(env.DB, message.from.id);
+        await send(telegramApi, chatId, "Мастер или тип отсутствия не найден.", userMenu);
+        return { handled: true, action: "master_absence_rejected" };
+      }
+      const absence = await repository.createMasterAbsence(
+        env.DB,
+        masterId,
+        absenceType,
+        validation.startDate,
+        validation.endDate
+      );
+      if (!absence) {
+        await send(
+          telegramApi,
+          chatId,
+          "Этот период пересекается с уже добавленным отсутствием. Введите другие даты или нажмите «❌ Отмена».",
+          { reply_markup: { keyboard: [[{ text: BUTTONS.cancel }]], resize_keyboard: true } }
+        );
+        return { handled: true, action: "master_absence_overlap" };
+      }
+      const [conflicts, absences] = await Promise.all([
+        repository.listMasterAppointmentsInRange(
+          env.DB,
+          masterId,
+          validation.startDate,
+          validation.endDate
+        ),
+        repository.listMasterAbsences(env.DB, masterId, moscowDateKey(now())),
+      ]);
+      await repository.clearConversationState(env.DB, message.from.id);
+      await send(
+        telegramApi,
+        chatId,
+        [
+          `✅ ${absenceTypeLabel(absenceType)} мастера ${master.name} добавлен.`,
+          `Даты: ${dateRangeLabel(absence)}.`,
+          ...(conflicts.length
+            ? [
+                `⚠️ На этот период уже назначены заявки: ${conflicts.map((item) => `#${item.id}`).join(", ")}. Их нужно перенести или сменить мастера.`,
+              ]
+            : []),
+        ].join("\n"),
+        userMenu
+      );
+      await send(
+        telegramApi,
+        chatId,
+        formatMasterAbsences(master, absences),
+        { reply_markup: masterAbsencesMenu(masterId, absences) }
+      );
+      return {
+        handled: true,
+        action: "master_absence_created",
+        masterId,
+        absenceId: absence.id,
+        conflicts: conflicts.length,
+      };
+    }
+
     if (scheduleState?.step === "awaiting_business_schedule_times") {
       const validation = parseScheduleTimes(command.text);
 
@@ -2146,12 +2528,19 @@ export async function handleTelegramUpdate(
         requestId
       );
       const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      const masterAbsent = requestDetails?.assigned_master_id
+        ? await repository.isMasterAbsentOnDate(
+            env.DB,
+            requestDetails.assigned_master_id,
+            moscowDateKey(validation.value)
+          )
+        : false;
       if (
         requestDetails?.assigned_master_id &&
-        !scheduleAllowsDateTime(
-          validation.value,
-          effectiveMasterSchedule(requestDetails, businessSchedule)
-        )
+        (!scheduleAllowsDateTime(
+            validation.value,
+            effectiveMasterSchedule(requestDetails, businessSchedule)
+          ) || masterAbsent)
       ) {
         await send(
           telegramApi,

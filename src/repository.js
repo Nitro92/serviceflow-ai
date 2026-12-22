@@ -151,6 +151,118 @@ export async function updateServiceMasterSchedule(
   return getServiceMaster(db, masterId);
 }
 
+export async function listMasterAbsences(db, masterId, fromDate = null) {
+  const result = await db
+    .prepare(
+      `SELECT id, master_id, absence_type, start_date, end_date, created_at
+       FROM master_absences
+       WHERE master_id = ?
+         AND (? IS NULL OR end_date >= ?)
+       ORDER BY start_date, end_date, id`
+    )
+    .bind(masterId, fromDate, fromDate)
+    .all();
+
+  return result.results || [];
+}
+
+export async function createMasterAbsence(
+  db,
+  masterId,
+  absenceType,
+  startDate,
+  endDate
+) {
+  const result = await db
+    .prepare(
+      `INSERT INTO master_absences (
+         master_id, absence_type, start_date, end_date
+       )
+       SELECT ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM service_masters WHERE id = ?
+       )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM master_absences
+           WHERE master_id = ?
+             AND start_date <= ?
+             AND end_date >= ?
+         )`
+    )
+    .bind(
+      masterId,
+      absenceType,
+      startDate,
+      endDate,
+      masterId,
+      masterId,
+      endDate,
+      startDate
+    )
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+  return db
+    .prepare(
+      `SELECT id, master_id, absence_type, start_date, end_date, created_at
+       FROM master_absences
+       WHERE id = ?`
+    )
+    .bind(Number(result.meta?.last_row_id))
+    .first();
+}
+
+export async function deleteMasterAbsence(db, masterId, absenceId) {
+  const result = await db
+    .prepare(
+      `DELETE FROM master_absences
+       WHERE id = ? AND master_id = ?`
+    )
+    .bind(absenceId, masterId)
+    .run();
+
+  return Number(result.meta?.changes || 0) > 0;
+}
+
+export async function isMasterAbsentOnDate(db, masterId, localDate) {
+  const row = await db
+    .prepare(
+      `SELECT id
+       FROM master_absences
+       WHERE master_id = ?
+         AND start_date <= ?
+         AND end_date >= ?
+       LIMIT 1`
+    )
+    .bind(masterId, localDate, localDate)
+    .first();
+
+  return Boolean(row);
+}
+
+export async function listMasterAppointmentsInRange(
+  db,
+  masterId,
+  startDate,
+  endDate
+) {
+  const result = await db
+    .prepare(
+      `SELECT id, scheduled_at
+       FROM service_requests
+       WHERE assigned_master_id = ?
+         AND status IN ('accepted', 'in_progress')
+         AND scheduled_at IS NOT NULL
+         AND date(scheduled_at, '+3 hours') BETWEEN ? AND ?
+       ORDER BY scheduled_at, id`
+    )
+    .bind(masterId, startDate, endDate)
+    .all();
+
+  return result.results || [];
+}
+
 export async function assignRequestMaster(db, requestId, masterId) {
   const result = await db
     .prepare(
@@ -176,9 +288,19 @@ export async function assignRequestMaster(db, requestId, masterId) {
                  strftime('%Y-%m-%dT%H:%M:%fZ', occupied.scheduled_at, '+60 minutes')
                ) > service_requests.scheduled_at
            )
+         )
+         AND (
+           scheduled_at IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM master_absences absence
+             WHERE absence.master_id = ?
+               AND date(service_requests.scheduled_at, '+3 hours')
+                   BETWEEN absence.start_date AND absence.end_date
+           )
          )`
     )
-    .bind(masterId, requestId, masterId, masterId)
+    .bind(masterId, requestId, masterId, masterId, masterId)
     .run();
 
   if (Number(result.meta?.changes || 0) === 0) return null;
@@ -450,6 +572,16 @@ export async function scheduleServiceRequest(
                ) > ?
            )
          )
+         AND (
+           ? IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM master_absences absence
+             WHERE absence.master_id = ?
+               AND date(?, '+3 hours')
+                   BETWEEN absence.start_date AND absence.end_date
+           )
+         )
          AND EXISTS (SELECT 1 FROM available)`
     )
     .bind(
@@ -463,6 +595,9 @@ export async function scheduleServiceRequest(
       assignedMasterId,
       assignedMasterId,
       scheduledEndAt,
+      scheduledAt,
+      assignedMasterId,
+      assignedMasterId,
       scheduledAt
     )
     .run();
@@ -633,6 +768,16 @@ export async function rescheduleCustomerAppointment(
                ) > ?
            )
          )
+         AND (
+           ? IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM master_absences absence
+             WHERE absence.master_id = ?
+               AND date(?, '+3 hours')
+                   BETWEEN absence.start_date AND absence.end_date
+           )
+         )
          AND EXISTS (
            SELECT 1
            FROM customers c
@@ -653,6 +798,9 @@ export async function rescheduleCustomerAppointment(
       current.assigned_master_id || null,
       current.assigned_master_id || null,
       scheduledEndAt,
+      scheduledAt,
+      current.assigned_master_id || null,
+      current.assigned_master_id || null,
       scheduledAt,
       String(telegramUserId)
     )
