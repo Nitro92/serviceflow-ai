@@ -1,0 +1,73 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { listAdminRequestsPage } from "../src/repository.js";
+
+test("admin archive query filters statuses and applies pagination", async () => {
+  const calls = [];
+  const db = {
+    prepare(sql) {
+      const call = { sql, values: [] };
+      calls.push(call);
+      return {
+        bind(...values) {
+          call.values = values;
+          return this;
+        },
+        async first() {
+          return { total: 7 };
+        },
+        async all() {
+          return {
+            results: [{ id: 2, status: "cancelled" }],
+          };
+        },
+      };
+    },
+  };
+
+  const result = await listAdminRequestsPage(db, {
+    scope: "archive",
+    status: "all",
+    page: 2,
+    pageSize: 5,
+  });
+
+  assert.deepEqual(calls[0].values, ["completed", "cancelled"]);
+  assert.deepEqual(calls[1].values, ["completed", "cancelled", 5, 5]);
+  assert.match(calls[1].sql, /LIMIT \? OFFSET \?/);
+  assert.deepEqual(result, {
+    requests: [{ id: 2, status: "cancelled" }],
+    total: 7,
+    page: 2,
+    pageSize: 5,
+    totalPages: 2,
+  });
+});
+
+test("admin request page clamps an outdated page number", async () => {
+  const db = {
+    prepare() {
+      return {
+        bind() {
+          return this;
+        },
+        async first() {
+          return { total: 1 };
+        },
+        async all() {
+          return { results: [] };
+        },
+      };
+    },
+  };
+
+  const result = await listAdminRequestsPage(db, {
+    scope: "active",
+    status: "new",
+    page: 99,
+  });
+
+  assert.equal(result.page, 1);
+  assert.equal(result.totalPages, 1);
+});

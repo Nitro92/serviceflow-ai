@@ -38,6 +38,7 @@ import {
   getRequestSchedulingDetails,
   isMasterAbsentOnDate,
   isMasterEligibleForService,
+  listAdminRequestsPage,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
@@ -82,6 +83,7 @@ const defaultRepository = {
   getRequestSchedulingDetails,
   isMasterAbsentOnDate,
   isMasterEligibleForService,
+  listAdminRequestsPage,
   listActiveRequests,
   listActiveServices,
   listCustomerRequests,
@@ -113,6 +115,7 @@ const BUTTONS = Object.freeze({
   confirm: "✅ Отправить заявку",
   myRequests: "📋 Мои заявки",
   adminRequests: "📥 Активные заявки",
+  archive: "🗂 Архив",
   businessSchedule: "⚙️ Расписание",
   masters: "👨‍🔧 Мастера",
 });
@@ -140,7 +143,10 @@ function mainMenu(chatId, adminChatId) {
       { text: BUTTONS.adminRequests },
       { text: BUTTONS.businessSchedule },
     ]);
-    keyboard.push([{ text: BUTTONS.masters }]);
+    keyboard.push([
+      { text: BUTTONS.masters },
+      { text: BUTTONS.archive },
+    ]);
   }
 
   return {
@@ -617,6 +623,61 @@ function adminStatusMenu(requestId, status = "new") {
   return { inline_keyboard: actions[status] || [] };
 }
 
+
+const ADMIN_REQUEST_PAGE_SIZE = 5;
+
+function adminRequestBrowserMenu(scope, status, page, totalPages) {
+  const activeFilters = [
+    { key: "all", text: "Все" },
+    { key: "new", text: "Новые" },
+    { key: "accepted", text: "Принятые" },
+    { key: "in_progress", text: "В работе" },
+  ];
+  const archiveFilters = [
+    { key: "all", text: "Все" },
+    { key: "completed", text: "Завершённые" },
+    { key: "cancelled", text: "Отклонённые" },
+  ];
+  const filters = scope === "archive" ? archiveFilters : activeFilters;
+  const rows = [];
+
+  for (let index = 0; index < filters.length; index += 2) {
+    rows.push(
+      filters.slice(index, index + 2).map((filter) => ({
+        text: `${filter.key === status ? "✅ " : ""}${filter.text}`,
+        callback_data: `adminreq:${scope}:${filter.key}:1`,
+      }))
+    );
+  }
+
+  const navigation = [];
+  if (page > 1) {
+    navigation.push({
+      text: "⬅️ Назад",
+      callback_data: `adminreq:${scope}:${status}:${page - 1}`,
+    });
+  }
+  if (page < totalPages) {
+    navigation.push({
+      text: "Вперёд ➡️",
+      callback_data: `adminreq:${scope}:${status}:${page + 1}`,
+    });
+  }
+  if (navigation.length) rows.push(navigation);
+
+  rows.push([
+    {
+      text: scope === "archive" ? "📥 Активные" : "🗂 Архив",
+      callback_data:
+        scope === "archive"
+          ? "adminreq:active:all:1"
+          : "adminreq:archive:all:1",
+    },
+  ]);
+
+  return { inline_keyboard: rows };
+}
+
 function appointmentSlotMenu(requestId, slots) {
   const rows = [];
   for (let index = 0; index < slots.length; index += 2) {
@@ -693,6 +754,64 @@ export async function handleTelegramUpdate(
   const analyze =
     dependencies.analyzeServiceProblem || analyzeServiceProblem;
   const now = dependencies.now || (() => new Date());
+  const showAdminRequests = async (
+    chatId,
+    scope = "active",
+    status = "all",
+    page = 1
+  ) => {
+    const result = await repository.listAdminRequestsPage(env.DB, {
+      scope,
+      status,
+      page,
+      pageSize: ADMIN_REQUEST_PAGE_SIZE,
+    });
+    const title = scope === "archive" ? "🗂 Архив заявок" : "📥 Активные заявки";
+
+    await send(
+      telegramApi,
+      chatId,
+      result.total
+        ? `${title}: ${result.total}`
+        : scope === "archive"
+          ? "Архив заявок пока пуст."
+          : "Активных заявок сейчас нет.",
+      mainMenu(chatId, env.ADMIN_CHAT_ID)
+    );
+
+    for (const serviceRequest of result.requests) {
+      const options = scope === "active"
+        ? {
+            reply_markup: adminStatusMenu(
+              serviceRequest.id,
+              serviceRequest.status
+            ),
+          }
+        : undefined;
+      await send(
+        telegramApi,
+        chatId,
+        formatActiveRequest(serviceRequest),
+        options
+      );
+    }
+
+    await send(
+      telegramApi,
+      chatId,
+      `Страница ${result.page} из ${result.totalPages}`,
+      {
+        reply_markup: adminRequestBrowserMenu(
+          scope,
+          status,
+          result.page,
+          result.totalPages
+        ),
+      }
+    );
+
+    return result;
+  };
 
   if (callback) {
     const callbackChatId = callback.message?.chat?.id;
@@ -773,6 +892,9 @@ export async function handleTelegramUpdate(
     );
     const appointmentCancelKeepMatch = callbackData.match(
       /^appointment:(\d+):cancel_keep$/
+    );
+    const adminRequestPageMatch = callbackData.match(
+      /^adminreq:(active|archive):(all|new|accepted|in_progress|completed|cancelled):(\d+)$/
     );
 
     if (newRequestServiceMatch) {
@@ -1327,7 +1449,8 @@ export async function handleTelegramUpdate(
         !masterServicesMatch &&
         !masterServiceToggleMatch &&
         !requestMasterMatch &&
-        !requestMasterAssignMatch) ||
+        !requestMasterAssignMatch &&
+        !adminRequestPageMatch) ||
       !env.ADMIN_CHAT_ID ||
       String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
     ) {
@@ -1337,6 +1460,26 @@ export async function handleTelegramUpdate(
         "Действие недоступно"
       );
       return { handled: true, action: "admin_action_denied" };
+    }
+
+    if (adminRequestPageMatch) {
+      const scope = adminRequestPageMatch[1];
+      const status = adminRequestPageMatch[2];
+      const page = Number(adminRequestPageMatch[3]);
+      await answerCallback(telegramApi, callback.id, "Список обновлён");
+      const result = await showAdminRequests(
+        callbackChatId,
+        scope,
+        status,
+        page
+      );
+      return {
+        handled: true,
+        action: "admin_requests_page",
+        scope,
+        status,
+        page: result.page,
+      };
     }
 
     if (masterAddMatch) {
@@ -2318,36 +2461,22 @@ export async function handleTelegramUpdate(
       return { handled: true, action: "admin_requests_denied" };
     }
 
-    const requests = await repository.listActiveRequests(env.DB);
-    if (!requests.length) {
-      await send(
-        telegramApi,
-        chatId,
-        "Активных заявок сейчас нет.",
-        userMenu
-      );
-    } else {
-      await send(
-        telegramApi,
-        chatId,
-        `📥 Активные заявки: ${requests.length}`,
-        userMenu
-      );
-      for (const request of requests) {
-        await send(
-          telegramApi,
-          chatId,
-          formatActiveRequest(request),
-          {
-            reply_markup: adminStatusMenu(
-              request.id,
-              request.status
-            ),
-          }
-        );
-      }
-    }
+    await showAdminRequests(chatId, "active", "all", 1);
     return { handled: true, action: "admin_requests" };
+  }
+
+  if (text === BUTTONS.archive) {
+    if (String(chatId) !== String(env.ADMIN_CHAT_ID || "")) {
+      await send(
+        telegramApi,
+        chatId,
+        "Команда доступна только администратору.",
+        userMenu
+      );
+      return { handled: true, action: "archive_denied" };
+    }
+    await showAdminRequests(chatId, "archive", "all", 1);
+    return { handled: true, action: "archive" };
   }
 
   if (

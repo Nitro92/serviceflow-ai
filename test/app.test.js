@@ -29,6 +29,15 @@ function createDependencies() {
     async listActiveRequests() {
       return [];
     },
+    async listAdminRequestsPage() {
+      return {
+        requests: [],
+        total: 0,
+        page: 1,
+        pageSize: 5,
+        totalPages: 1,
+      };
+    },
     async listServiceMasters() {
       return [];
     },
@@ -248,16 +257,22 @@ test("customer can list own requests", async () => {
 
 test("admin can list active requests with controls", async () => {
   const dependencies = createDependencies();
-  dependencies.repository.listActiveRequests = async () => [
-    {
-      id: 5,
-      status: "accepted",
-      problem_text: "Стук в подвеске",
-      first_name: "Иван",
-      username: "ivan",
-      phone: "+79991234567",
-    },
-  ];
+  dependencies.repository.listAdminRequestsPage = async () => ({
+    requests: [
+      {
+        id: 5,
+        status: "accepted",
+        problem_text: "Стук в подвеске",
+        first_name: "Иван",
+        username: "ivan",
+        phone: "+79991234567",
+      },
+    ],
+    total: 1,
+    page: 1,
+    pageSize: 5,
+    totalPages: 1,
+  });
   const update = createUpdate("📥 Активные заявки");
   update.message.chat.id = 999;
 
@@ -272,7 +287,7 @@ test("admin can list active requests with controls", async () => {
   );
 
   assert.equal(result.action, "admin_requests");
-  assert.equal(dependencies.messages.length, 2);
+  assert.equal(dependencies.messages.length, 3);
   assert.match(dependencies.messages[1].text, /Заявка #5/);
   assert.equal(
     dependencies.messages[1].options.reply_markup.inline_keyboard[0][0]
@@ -288,6 +303,95 @@ test("admin can list active requests with controls", async () => {
     dependencies.messages[1].options.reply_markup.inline_keyboard[2][0]
       .text,
     "🔧 В работу"
+  );
+  assert.equal(dependencies.messages[2].text, "Страница 1 из 1");
+  assert.equal(
+    dependencies.messages[2].options.reply_markup.inline_keyboard.at(-1)[0]
+      .text,
+    "🗂 Архив"
+  );
+});
+
+test("admin can open the archive without action buttons", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.listAdminRequestsPage = async (db, options) => {
+    assert.deepEqual(options, {
+      scope: "archive",
+      status: "all",
+      page: 1,
+      pageSize: 5,
+    });
+    return {
+      requests: [
+        {
+          id: 6,
+          status: "completed",
+          problem_text: "Замена масла завершена",
+          first_name: "Иван",
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 5,
+      totalPages: 1,
+    };
+  };
+  const update = createUpdate("🗂 Архив");
+  update.message.chat.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "archive");
+  assert.equal(dependencies.messages.length, 3);
+  assert.match(dependencies.messages[1].text, /Завершена/);
+  assert.equal(dependencies.messages[1].options, undefined);
+});
+
+test("admin can filter and paginate request archive", async () => {
+  const dependencies = createDependencies();
+  let receivedOptions;
+  dependencies.repository.listAdminRequestsPage = async (db, options) => {
+    receivedOptions = options;
+    return {
+      requests: [],
+      total: 7,
+      page: 2,
+      pageSize: 5,
+      totalPages: 2,
+    };
+  };
+  const update = {
+    update_id: 2,
+    callback_query: {
+      id: "callback-archive-page",
+      from: { id: 999 },
+      data: "adminreq:archive:cancelled:2",
+      message: { chat: { id: 999 }, message_id: 50 },
+    },
+  };
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.deepEqual(receivedOptions, {
+    scope: "archive",
+    status: "cancelled",
+    page: 2,
+    pageSize: 5,
+  });
+  assert.equal(result.action, "admin_requests_page");
+  assert.equal(result.page, 2);
+  assert.equal(
+    dependencies.messages.at(-1).options.reply_markup.inline_keyboard[2][0]
+      .text,
+    "⬅️ Назад"
   );
 });
 

@@ -509,6 +509,86 @@ export async function listActiveRequests(db, limit = 20) {
   return result.results || [];
 }
 
+
+const ADMIN_REQUEST_STATUS_FILTERS = Object.freeze({
+  active: Object.freeze({
+    all: Object.freeze(["new", "accepted", "in_progress"]),
+    new: Object.freeze(["new"]),
+    accepted: Object.freeze(["accepted"]),
+    in_progress: Object.freeze(["in_progress"]),
+  }),
+  archive: Object.freeze({
+    all: Object.freeze(["completed", "cancelled"]),
+    completed: Object.freeze(["completed"]),
+    cancelled: Object.freeze(["cancelled"]),
+  }),
+});
+
+export async function listAdminRequestsPage(
+  db,
+  { scope = "active", status = "all", page = 1, pageSize = 5 } = {}
+) {
+  const scopeFilters = ADMIN_REQUEST_STATUS_FILTERS[scope]
+    || ADMIN_REQUEST_STATUS_FILTERS.active;
+  const statuses = scopeFilters[status] || scopeFilters.all;
+  const normalizedPageSize = Math.min(10, Math.max(1, Number(pageSize) || 5));
+  const placeholders = statuses.map(() => "?").join(", ");
+
+  const countRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS total
+       FROM service_requests
+       WHERE status IN (${placeholders})`
+    )
+    .bind(...statuses)
+    .first();
+
+  const total = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / normalizedPageSize));
+  const normalizedPage = Math.min(
+    totalPages,
+    Math.max(1, Number(page) || 1)
+  );
+  const offset = (normalizedPage - 1) * normalizedPageSize;
+
+  const result = await db
+    .prepare(
+      `SELECT
+         r.id,
+         r.problem_text,
+         r.status,
+         r.scheduled_at,
+         r.created_at,
+         s.name AS service_name,
+         COALESCE(r.scheduled_duration_minutes, s.duration_minutes, 60)
+           AS duration_minutes,
+         r.service_post,
+         r.assigned_master_id,
+         m.name AS master_name,
+         c.first_name,
+         c.username,
+         c.phone,
+         c.telegram_user_id
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
+       WHERE r.status IN (${placeholders})
+       ORDER BY r.id DESC
+       LIMIT ? OFFSET ?`
+    )
+    .bind(...statuses, normalizedPageSize, offset)
+    .all();
+
+  return {
+    requests: result.results || [],
+    total,
+    page: normalizedPage,
+    pageSize: normalizedPageSize,
+    totalPages,
+  };
+}
+
 export async function upsertCustomer(db, telegramUser) {
   const telegramUserId = String(telegramUser.id);
   const firstName = telegramUser.first_name || null;
