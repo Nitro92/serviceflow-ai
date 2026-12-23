@@ -7,6 +7,7 @@ import {
   canCustomerChangeAppointment,
   filterAvailableVisitSlots,
   formatAdminRequest,
+  formatAdminRequestList,
   formatAppointmentReminder,
   formatBusinessSchedule,
   formatCustomerRequests,
@@ -19,6 +20,27 @@ import {
   parseVisitDateTime,
   validateProblemText,
 } from "../src/domain.js";
+
+test("admin request list is compact and truncates long problems", () => {
+  const text = formatAdminRequestList(
+    [
+      {
+        id: 16,
+        status: "cancelled",
+        service_name: "Шиномонтаж",
+        first_name: "Vyacheslav",
+        problem_text: "Очень длинное описание неисправности ".repeat(4),
+      },
+    ],
+    { scope: "archive", total: 14, page: 1, totalPages: 3 }
+  );
+
+  assert.match(text, /Архив заявок: 14/);
+  assert.match(text, /Страница 1 из 3/);
+  assert.match(text, /#16 · ❌ Отменена/);
+  assert.match(text, /Шиномонтаж · Vyacheslav/);
+  assert.match(text, /…/);
+});
 
 test("normalizeText trims and collapses spaces", () => {
   assert.equal(

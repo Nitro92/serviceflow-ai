@@ -683,6 +683,48 @@ export function formatActiveRequest(request) {
   ].join("\n");
 }
 
+export function formatAdminRequestList(
+  requests,
+  { scope = "active", total = 0, page = 1, totalPages = 1 } = {}
+) {
+  const title = scope === "archive" ? "🗂 Архив заявок" : "📥 Активные заявки";
+  const lines = [
+    `${title}: ${total}`,
+    `Страница ${page} из ${totalPages}`,
+  ];
+
+  if (!requests.length) {
+    lines.push(
+      "",
+      scope === "archive"
+        ? "По выбранному фильтру заявок нет."
+        : "Активных заявок по выбранному фильтру нет."
+    );
+    return lines.join("\n");
+  }
+
+  for (const request of requests) {
+    const service = request.service_name || "Услуга не определена";
+    const customer = request.first_name || "Без имени";
+    const problem = String(request.problem_text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const preview = problem.length > 70
+      ? `${problem.slice(0, 67)}…`
+      : problem;
+
+    lines.push(
+      "",
+      `#${request.id} · ${statusLabel(request.status)}`,
+      `${service} · ${customer}`,
+      ...(preview ? [preview] : [])
+    );
+  }
+
+  lines.push("", "Нажмите кнопку с номером, чтобы открыть полную карточку.");
+  return lines.join("\n");
+}
+
 export function buildHelpText() {
   return [
     "🚗 ServiceFlow AI",

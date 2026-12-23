@@ -1,7 +1,39 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { setTelegramWebhook } from "../src/telegram.js";
+import {
+  editTelegramMessageText,
+  setTelegramWebhook,
+} from "../src/telegram.js";
+
+test("editTelegramMessageText edits the existing Telegram message", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured;
+  globalThis.fetch = async (url, options) => {
+    captured = { url, body: JSON.parse(options.body) };
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  try {
+    await editTelegramMessageText(
+      "https://api.telegram.test/bot",
+      999,
+      50,
+      "Страница 2 из 3",
+      { reply_markup: { inline_keyboard: [] } }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(captured.url, "https://api.telegram.test/bot/editMessageText");
+  assert.deepEqual(captured.body, {
+    chat_id: 999,
+    message_id: 50,
+    text: "Страница 2 из 3",
+    reply_markup: { inline_keyboard: [] },
+  });
+});
 
 test("setTelegramWebhook sends a protected permanent URL", async () => {
   const originalFetch = globalThis.fetch;

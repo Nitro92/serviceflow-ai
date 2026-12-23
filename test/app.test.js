@@ -23,6 +23,9 @@ function createDependencies() {
         duration_minutes: 60,
       };
     },
+    async getAdminRequest() {
+      return null;
+    },
     async listCustomerRequests() {
       return [];
     },
@@ -181,6 +184,10 @@ function createDependencies() {
       });
       return { ok: true };
     },
+    async editTelegramMessageText(api, chatId, messageId, text, options) {
+      messages.push({ api, chatId, messageId, text, options, editText: true });
+      return { ok: true };
+    },
   };
 }
 
@@ -255,7 +262,7 @@ test("customer can list own requests", async () => {
   assert.match(dependencies.messages[0].text, /Завершена/);
 });
 
-test("admin can list active requests with controls", async () => {
+test("admin sees active requests as one compact list", async () => {
   const dependencies = createDependencies();
   dependencies.repository.listAdminRequestsPage = async () => ({
     requests: [
@@ -287,32 +294,23 @@ test("admin can list active requests with controls", async () => {
   );
 
   assert.equal(result.action, "admin_requests");
-  assert.equal(dependencies.messages.length, 3);
-  assert.match(dependencies.messages[1].text, /Заявка #5/);
+  assert.equal(dependencies.messages.length, 1);
+  assert.match(dependencies.messages[0].text, /Активные заявки: 1/);
+  assert.match(dependencies.messages[0].text, /#5 · ✅ Принята/);
+  assert.match(dependencies.messages[0].text, /Стук в подвеске/);
   assert.equal(
-    dependencies.messages[1].options.reply_markup.inline_keyboard[0][0]
+    dependencies.messages[0].options.reply_markup.inline_keyboard[0][0]
       .text,
-    "📅 Назначить визит"
+    "📄 #5"
   );
   assert.equal(
-    dependencies.messages[1].options.reply_markup.inline_keyboard[1][0]
-      .text,
-    "👨‍🔧 Назначить мастера"
-  );
-  assert.equal(
-    dependencies.messages[1].options.reply_markup.inline_keyboard[2][0]
-      .text,
-    "🔧 В работу"
-  );
-  assert.equal(dependencies.messages[2].text, "Страница 1 из 1");
-  assert.equal(
-    dependencies.messages[2].options.reply_markup.inline_keyboard.at(-1)[0]
+    dependencies.messages[0].options.reply_markup.inline_keyboard.at(-1)[0]
       .text,
     "🗂 Архив"
   );
 });
 
-test("admin can open the archive without action buttons", async () => {
+test("admin sees archive as one compact list", async () => {
   const dependencies = createDependencies();
   dependencies.repository.listAdminRequestsPage = async (db, options) => {
     assert.deepEqual(options, {
@@ -346,9 +344,13 @@ test("admin can open the archive without action buttons", async () => {
   );
 
   assert.equal(result.action, "archive");
-  assert.equal(dependencies.messages.length, 3);
-  assert.match(dependencies.messages[1].text, /Завершена/);
-  assert.equal(dependencies.messages[1].options, undefined);
+  assert.equal(dependencies.messages.length, 1);
+  assert.match(dependencies.messages[0].text, /Архив заявок: 1/);
+  assert.match(dependencies.messages[0].text, /#6 · 🏁 Завершена/);
+  assert.equal(
+    dependencies.messages[0].options.reply_markup.inline_keyboard[0][0].text,
+    "📄 #6"
+  );
 });
 
 test("admin can filter and paginate request archive", async () => {
@@ -388,11 +390,78 @@ test("admin can filter and paginate request archive", async () => {
   });
   assert.equal(result.action, "admin_requests_page");
   assert.equal(result.page, 2);
+  assert.equal(dependencies.messages.at(-1).editText, true);
+  assert.equal(dependencies.messages.at(-1).messageId, 50);
   assert.equal(
     dependencies.messages.at(-1).options.reply_markup.inline_keyboard[2][0]
       .text,
     "⬅️ Назад"
   );
+});
+
+test("admin can open an active request from the compact list", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getAdminRequest = async (db, requestId) => ({
+    id: requestId,
+    status: "accepted",
+    problem_text: "Стук в подвеске",
+    first_name: "Иван",
+    service_name: "Диагностика ходовой",
+  });
+  const update = {
+    update_id: 3,
+    callback_query: {
+      id: "callback-open-request",
+      from: { id: 999 },
+      data: "adminreq:view:active:all:1:5",
+      message: { chat: { id: 999 }, message_id: 51 },
+    },
+  };
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "admin_request_opened");
+  assert.equal(result.requestId, 5);
+  const card = dependencies.messages.find((message) => !message.callback);
+  assert.match(card.text, /Заявка #5/);
+  assert.equal(
+    card.options.reply_markup.inline_keyboard[0][0].text,
+    "📅 Назначить визит"
+  );
+});
+
+test("archived request opens without action buttons", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getAdminRequest = async (db, requestId) => ({
+    id: requestId,
+    status: "cancelled",
+    problem_text: "Тестовая заявка",
+    first_name: "Иван",
+  });
+  const update = {
+    update_id: 4,
+    callback_query: {
+      id: "callback-open-archive",
+      from: { id: 999 },
+      data: "adminreq:view:archive:cancelled:1:16",
+      message: { chat: { id: 999 }, message_id: 52 },
+    },
+  };
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "admin_request_opened");
+  const card = dependencies.messages.find((message) => !message.callback);
+  assert.match(card.text, /Отменена/);
+  assert.equal(card.options, undefined);
 });
 
 test("short request is rejected without database write", async () => {
