@@ -69,6 +69,38 @@ export async function editTelegramReplyMarkup(
   return response;
 }
 
+export async function editTelegramMessageText(
+  telegramApi,
+  chatId,
+  messageId,
+  text,
+  options = {}
+) {
+  const response = await fetch(`${telegramApi}/editMessageText`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      ...options,
+    }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text();
+    if (
+      response.status === 400 &&
+      body.includes("message is not modified")
+    ) {
+      return response;
+    }
+    throw new Error(`Telegram editMessageText failed: ${response.status}`);
+  }
+
+  return response;
+}
+
 export async function setTelegramWebhook(
   telegramApi,
   webhookUrl,

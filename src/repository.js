@@ -589,6 +589,35 @@ export async function listAdminRequestsPage(
   };
 }
 
+export async function getAdminRequest(db, requestId) {
+  return db
+    .prepare(
+      `SELECT
+         r.id,
+         r.problem_text,
+         r.status,
+         r.scheduled_at,
+         r.created_at,
+         s.name AS service_name,
+         COALESCE(r.scheduled_duration_minutes, s.duration_minutes, 60)
+           AS duration_minutes,
+         r.service_post,
+         r.assigned_master_id,
+         m.name AS master_name,
+         c.first_name,
+         c.username,
+         c.phone,
+         c.telegram_user_id
+       FROM service_requests r
+       JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
+       WHERE r.id = ?`
+    )
+    .bind(requestId)
+    .first();
+}
+
 export async function upsertCustomer(db, telegramUser) {
   const telegramUserId = String(telegramUser.id);
   const firstName = telegramUser.first_name || null;

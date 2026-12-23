@@ -6,6 +6,7 @@ import {
   buildHelpText,
   formatBusinessSchedule,
   formatAdminRequest,
+  formatAdminRequestList,
   formatActiveRequest,
   formatCustomerRequests,
   formatRequestPreview,
@@ -31,6 +32,7 @@ import {
   createServiceMaster,
   deleteMasterAbsence,
   getActiveService,
+  getAdminRequest,
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
@@ -62,6 +64,7 @@ import {
 } from "./repository.js";
 import {
   answerTelegramCallback,
+  editTelegramMessageText,
   editTelegramReplyMarkup,
   sendTelegramMessage,
 } from "./telegram.js";
@@ -76,6 +79,7 @@ const defaultRepository = {
   createServiceMaster,
   deleteMasterAbsence,
   getActiveService,
+  getAdminRequest,
   getBusinessSchedule,
   getConversationState,
   getCustomerScheduledRequest,
@@ -626,7 +630,13 @@ function adminStatusMenu(requestId, status = "new") {
 
 const ADMIN_REQUEST_PAGE_SIZE = 5;
 
-function adminRequestBrowserMenu(scope, status, page, totalPages) {
+function adminRequestBrowserMenu(
+  scope,
+  status,
+  page,
+  totalPages,
+  requests = []
+) {
   const activeFilters = [
     { key: "all", text: "Все" },
     { key: "new", text: "Новые" },
@@ -640,6 +650,15 @@ function adminRequestBrowserMenu(scope, status, page, totalPages) {
   ];
   const filters = scope === "archive" ? archiveFilters : activeFilters;
   const rows = [];
+
+  for (let index = 0; index < requests.length; index += 2) {
+    rows.push(
+      requests.slice(index, index + 2).map((request) => ({
+        text: `📄 #${request.id}`,
+        callback_data: `adminreq:view:${scope}:${status}:${page}:${request.id}`,
+      }))
+    );
+  }
 
   for (let index = 0; index < filters.length; index += 2) {
     rows.push(
@@ -748,6 +767,8 @@ export async function handleTelegramUpdate(
     dependencies.answerTelegramCallback || answerTelegramCallback;
   const editReplyMarkup =
     dependencies.editTelegramReplyMarkup || editTelegramReplyMarkup;
+  const editMessageText =
+    dependencies.editTelegramMessageText || editTelegramMessageText;
   const telegramApi =
     dependencies.telegramApi ||
     `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}`;
@@ -758,7 +779,8 @@ export async function handleTelegramUpdate(
     chatId,
     scope = "active",
     status = "all",
-    page = 1
+    page = 1,
+    messageId = null
   ) => {
     const result = await repository.listAdminRequestsPage(env.DB, {
       scope,
@@ -766,49 +788,27 @@ export async function handleTelegramUpdate(
       page,
       pageSize: ADMIN_REQUEST_PAGE_SIZE,
     });
-    const title = scope === "archive" ? "🗂 Архив заявок" : "📥 Активные заявки";
+    const text = formatAdminRequestList(result.requests, {
+      scope,
+      total: result.total,
+      page: result.page,
+      totalPages: result.totalPages,
+    });
+    const options = {
+      reply_markup: adminRequestBrowserMenu(
+        scope,
+        status,
+        result.page,
+        result.totalPages,
+        result.requests
+      ),
+    };
 
-    await send(
-      telegramApi,
-      chatId,
-      result.total
-        ? `${title}: ${result.total}`
-        : scope === "archive"
-          ? "Архив заявок пока пуст."
-          : "Активных заявок сейчас нет.",
-      mainMenu(chatId, env.ADMIN_CHAT_ID)
-    );
-
-    for (const serviceRequest of result.requests) {
-      const options = scope === "active"
-        ? {
-            reply_markup: adminStatusMenu(
-              serviceRequest.id,
-              serviceRequest.status
-            ),
-          }
-        : undefined;
-      await send(
-        telegramApi,
-        chatId,
-        formatActiveRequest(serviceRequest),
-        options
-      );
+    if (messageId) {
+      await editMessageText(telegramApi, chatId, messageId, text, options);
+    } else {
+      await send(telegramApi, chatId, text, options);
     }
-
-    await send(
-      telegramApi,
-      chatId,
-      `Страница ${result.page} из ${result.totalPages}`,
-      {
-        reply_markup: adminRequestBrowserMenu(
-          scope,
-          status,
-          result.page,
-          result.totalPages
-        ),
-      }
-    );
 
     return result;
   };
@@ -895,6 +895,9 @@ export async function handleTelegramUpdate(
     );
     const adminRequestPageMatch = callbackData.match(
       /^adminreq:(active|archive):(all|new|accepted|in_progress|completed|cancelled):(\d+)$/
+    );
+    const adminRequestViewMatch = callbackData.match(
+      /^adminreq:view:(active|archive):(all|new|accepted|in_progress|completed|cancelled):(\d+):(\d+)$/
     );
 
     if (newRequestServiceMatch) {
@@ -1450,7 +1453,8 @@ export async function handleTelegramUpdate(
         !masterServiceToggleMatch &&
         !requestMasterMatch &&
         !requestMasterAssignMatch &&
-        !adminRequestPageMatch) ||
+        !adminRequestPageMatch &&
+        !adminRequestViewMatch) ||
       !env.ADMIN_CHAT_ID ||
       String(callbackChatId) !== String(env.ADMIN_CHAT_ID)
     ) {
@@ -1471,7 +1475,8 @@ export async function handleTelegramUpdate(
         callbackChatId,
         scope,
         status,
-        page
+        page,
+        callback.message.message_id
       );
       return {
         handled: true,
@@ -1480,6 +1485,32 @@ export async function handleTelegramUpdate(
         status,
         page: result.page,
       };
+    }
+
+    if (adminRequestViewMatch) {
+      const requestId = Number(adminRequestViewMatch[4]);
+      const serviceRequest = await repository.getAdminRequest(
+        env.DB,
+        requestId
+      );
+      if (!serviceRequest) {
+        await answerCallback(telegramApi, callback.id, "Заявка не найдена");
+        return { handled: true, action: "admin_request_not_found", requestId };
+      }
+
+      await answerCallback(telegramApi, callback.id, `Заявка #${requestId}`);
+      const isActive = ["new", "accepted", "in_progress"].includes(
+        serviceRequest.status
+      );
+      await send(
+        telegramApi,
+        callbackChatId,
+        formatActiveRequest(serviceRequest),
+        isActive
+          ? { reply_markup: adminStatusMenu(requestId, serviceRequest.status) }
+          : undefined
+      );
+      return { handled: true, action: "admin_request_opened", requestId };
     }
 
     if (masterAddMatch) {

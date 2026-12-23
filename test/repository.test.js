@@ -1,7 +1,31 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { listAdminRequestsPage } from "../src/repository.js";
+import { getAdminRequest, listAdminRequestsPage } from "../src/repository.js";
+
+test("admin can fetch one full request card", async () => {
+  let call;
+  const db = {
+    prepare(sql) {
+      call = { sql, values: [] };
+      return {
+        bind(...values) {
+          call.values = values;
+          return this;
+        },
+        async first() {
+          return { id: 16, status: "cancelled" };
+        },
+      };
+    },
+  };
+
+  const result = await getAdminRequest(db, 16);
+
+  assert.deepEqual(call.values, [16]);
+  assert.match(call.sql, /WHERE r\.id = \?/);
+  assert.deepEqual(result, { id: 16, status: "cancelled" });
+});
 
 test("admin archive query filters statuses and applies pagination", async () => {
   const calls = [];
