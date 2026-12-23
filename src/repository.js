@@ -281,6 +281,35 @@ export async function updateServiceMasterSchedule(
   return getServiceMaster(db, masterId);
 }
 
+export async function updateServiceMasterTelegramId(
+  db,
+  masterId,
+  telegramUserId
+) {
+  const normalizedId = telegramUserId == null
+    ? null
+    : String(telegramUserId);
+  const result = await db
+    .prepare(
+      `UPDATE service_masters
+       SET telegram_user_id = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?
+         AND (
+           ? IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM service_masters occupied
+             WHERE occupied.telegram_user_id = ?
+               AND occupied.id <> ?
+           )
+         )`
+    )
+    .bind(normalizedId, masterId, normalizedId, normalizedId, masterId)
+    .run();
+
+  if (Number(result.meta?.changes || 0) === 0) return null;
+  return getServiceMaster(db, masterId);
+}
+
 export async function listMasterAbsences(db, masterId, fromDate = null) {
   const result = await db
     .prepare(
@@ -445,9 +474,15 @@ export async function assignRequestMaster(db, requestId, masterId) {
   if (Number(result.meta?.changes || 0) === 0) return null;
   return db
     .prepare(
-      `SELECT r.id, r.assigned_master_id, m.name AS master_name
+      `SELECT r.id, r.assigned_master_id, r.problem_text, r.scheduled_at,
+              m.name AS master_name,
+              m.telegram_user_id AS master_telegram_user_id,
+              s.name AS service_name,
+              c.first_name AS customer_name
        FROM service_requests r
        JOIN service_masters m ON m.id = r.assigned_master_id
+       JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
        WHERE r.id = ?`
     )
     .bind(requestId)
@@ -677,6 +712,7 @@ export async function getRequestSchedulingDetails(db, requestId) {
     .prepare(
       `SELECT r.id, r.service_id, r.assigned_master_id, r.scheduled_at,
               m.name AS master_name,
+              m.telegram_user_id AS master_telegram_user_id,
               m.work_days_json AS master_work_days_json,
               m.slot_times_json AS master_slot_times_json,
               s.name AS service_name,
@@ -734,9 +770,16 @@ export async function updateServiceRequestStatus(
          r.id,
          r.status,
          r.problem_text,
-         c.telegram_user_id AS customer_telegram_user_id
+         r.scheduled_at,
+         s.name AS service_name,
+         c.first_name AS customer_name,
+         c.telegram_user_id AS customer_telegram_user_id,
+         m.name AS master_name,
+         m.telegram_user_id AS master_telegram_user_id
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
        WHERE r.id = ?`
     )
     .bind(requestId)
@@ -873,9 +916,14 @@ export async function scheduleServiceRequest(
          r.service_post,
          r.assigned_master_id,
          m.name AS master_name,
+         m.telegram_user_id AS master_telegram_user_id,
+         s.name AS service_name,
+         r.problem_text,
+         c.first_name AS customer_name,
          c.telegram_user_id AS customer_telegram_user_id
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
        LEFT JOIN service_masters m ON m.id = r.assigned_master_id
        WHERE r.id = ?`
     )
@@ -895,9 +943,12 @@ export async function getCustomerScheduledRequest(
                 AS scheduled_duration_minutes,
               r.service_post, r.customer_confirmed_at,
               r.assigned_master_id, m.name AS master_name,
+              m.telegram_user_id AS master_telegram_user_id,
               m.work_days_json AS master_work_days_json,
               m.slot_times_json AS master_slot_times_json,
-              s.name AS service_name
+              s.name AS service_name,
+              r.problem_text,
+              c.first_name AS customer_name
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
        LEFT JOIN services s ON s.id = r.service_id
@@ -1084,6 +1135,10 @@ export async function rescheduleCustomerAppointment(
     scheduled_duration_minutes: durationMinutes,
     assigned_master_id: current.assigned_master_id,
     master_name: current.master_name,
+    master_telegram_user_id: current.master_telegram_user_id,
+    service_name: current.service_name,
+    problem_text: current.problem_text,
+    customer_name: current.customer_name,
   };
 }
 
@@ -1123,9 +1178,15 @@ export async function cancelCustomerAppointment(
          r.id,
          r.scheduled_at,
          r.customer_cancel_reason,
-         c.first_name
+         r.problem_text,
+         s.name AS service_name,
+         c.first_name,
+         m.name AS master_name,
+         m.telegram_user_id AS master_telegram_user_id
        FROM service_requests r
        JOIN customers c ON c.id = r.customer_id
+       LEFT JOIN services s ON s.id = r.service_id
+       LEFT JOIN service_masters m ON m.id = r.assigned_master_id
        WHERE r.id = ?`
     )
     .bind(requestId)

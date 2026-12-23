@@ -11,6 +11,9 @@ import {
   formatAppointmentReminder,
   formatBusinessSchedule,
   formatCustomerRequests,
+  formatMasterAssignmentNotification,
+  formatMasterScheduleNotification,
+  formatMasterStatusNotification,
   formatRequestConfirmation,
   formatScheduleNotification,
   formatServiceList,
@@ -20,6 +23,31 @@ import {
   parseVisitDateTime,
   validateProblemText,
 } from "../src/domain.js";
+
+test("master notifications contain the operational details", () => {
+  const request = {
+    id: 42,
+    status: "cancelled",
+    customer_name: "Иван",
+    service_name: "Диагностика",
+    problem_text: "Стук в подвеске",
+    scheduled_at: "2026-12-24T07:00:00.000Z",
+  };
+
+  assert.match(formatMasterAssignmentNotification(request), /Иван/);
+  assert.match(formatMasterAssignmentNotification(request), /Стук в подвеске/);
+  assert.match(
+    formatMasterScheduleNotification(
+      request,
+      "2026-12-23T07:00:00.000Z"
+    ),
+    /Было: 23\.12\.2026 10:00/
+  );
+  assert.match(
+    formatMasterStatusNotification(request, "Клиент заболел"),
+    /Причина: Клиент заболел/
+  );
+});
 
 test("admin request list is compact and truncates long problems", () => {
   const text = formatAdminRequestList(
@@ -54,6 +82,10 @@ test("parseCommand understands bot username suffix", () => {
     parseCommand("/services@ServiceFlowBot"),
     { type: "services" }
   );
+});
+
+test("parseCommand understands Telegram ID command", () => {
+  assert.deepEqual(parseCommand("/id"), { type: "telegram_id" });
 });
 
 test("parseCommand extracts request description", () => {

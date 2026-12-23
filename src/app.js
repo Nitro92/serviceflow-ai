@@ -9,6 +9,9 @@ import {
   formatAdminRequestList,
   formatActiveRequest,
   formatCustomerRequests,
+  formatMasterAssignmentNotification,
+  formatMasterScheduleNotification,
+  formatMasterStatusNotification,
   formatRequestPreview,
   formatRequestConfirmation,
   formatScheduleNotification,
@@ -57,6 +60,7 @@ import {
   setMasterService,
   toggleServiceMaster,
   updateServiceMasterSchedule,
+  updateServiceMasterTelegramId,
   updateBusinessSchedule,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -104,6 +108,7 @@ const defaultRepository = {
   setMasterService,
   toggleServiceMaster,
   updateServiceMasterSchedule,
+  updateServiceMasterTelegramId,
   updateBusinessSchedule,
   updateCustomerPhone,
   updateServiceRequestStatus,
@@ -508,6 +513,7 @@ function formatMasterSchedule(master, businessSchedule) {
   return [
     `👨‍🔧 Мастер: ${master.name}`,
     `Статус: ${Number(master.is_active) === 1 ? "✅ работает" : "▫️ выключен"}`,
+    `Уведомления: ${master.telegram_user_id ? `✅ подключены · ID ${master.telegram_user_id}` : "▫️ не подключены"}`,
     `График: ${master.workDays || master.slotTimes ? "индивидуальный" : "общий автосервиса"}`,
     `Рабочие дни: ${schedule.workDays.map((day) => labels[day - 1]).join(", ")}`,
     `Время приёма: ${schedule.slotTimes.join(", ")}`,
@@ -537,6 +543,10 @@ function masterScheduleMenu(master, businessSchedule) {
       [{
         text: "🔧 Специализация",
         callback_data: `master:${master.id}:services`,
+      }],
+      [{
+        text: "📲 Telegram-уведомления",
+        callback_data: `master:${master.id}:telegram`,
       }],
       [{
         text: "↩️ Использовать общее расписание",
@@ -775,6 +785,19 @@ export async function handleTelegramUpdate(
   const analyze =
     dependencies.analyzeServiceProblem || analyzeServiceProblem;
   const now = dependencies.now || (() => new Date());
+  const notifyMaster = async (telegramUserId, text) => {
+    if (!telegramUserId) return false;
+    try {
+      await send(telegramApi, telegramUserId, text);
+      return true;
+    } catch (error) {
+      console.warn(
+        "Master notification unavailable:",
+        error instanceof Error ? error.message : "unknown error"
+      );
+      return false;
+    }
+  };
   const showAdminRequests = async (
     chatId,
     scope = "active",
@@ -845,6 +868,7 @@ export async function handleTelegramUpdate(
     const masterSettingsMatch = callbackData.match(/^master:(\d+):settings$/);
     const masterDayMatch = callbackData.match(/^master:(\d+):day:([1-7])$/);
     const masterTimesMatch = callbackData.match(/^master:(\d+):times$/);
+    const masterTelegramMatch = callbackData.match(/^master:(\d+):telegram$/);
     const masterResetScheduleMatch = callbackData.match(
       /^master:(\d+):reset_schedule$/
     );
@@ -1134,6 +1158,17 @@ export async function handleTelegramUpdate(
           ].join("\n")
         );
       }
+      await notifyMaster(
+        serviceRequest.master_telegram_user_id,
+        formatMasterStatusNotification(
+          {
+            ...serviceRequest,
+            status: "cancelled",
+            customer_name: serviceRequest.first_name,
+          },
+          serviceRequest.customer_cancel_reason
+        )
+      );
       return { handled: true, action: "appointment_cancelled", requestId };
     }
 
@@ -1421,6 +1456,13 @@ export async function handleTelegramUpdate(
           ].join("\n")
         );
       }
+      await notifyMaster(
+        serviceRequest.master_telegram_user_id,
+        formatMasterScheduleNotification(
+          serviceRequest,
+          serviceRequest.previous_scheduled_at
+        )
+      );
 
       return {
         handled: true,
@@ -1444,6 +1486,7 @@ export async function handleTelegramUpdate(
         !masterSettingsMatch &&
         !masterDayMatch &&
         !masterTimesMatch &&
+        !masterTelegramMatch &&
         !masterResetScheduleMatch &&
         !masterAbsencesMatch &&
         !masterAbsenceAddMatch &&
@@ -1649,6 +1692,35 @@ export async function handleTelegramUpdate(
         scheduleTimesMenu
       );
       return { handled: true, action: "master_schedule_times_started", masterId };
+    }
+
+    if (masterTelegramMatch) {
+      const masterId = Number(masterTelegramMatch[1]);
+      const master = await repository.getServiceMaster(env.DB, masterId);
+      if (!master) {
+        await answerCallback(telegramApi, callback.id, "Мастер не найден");
+        return { handled: true, action: "master_telegram_rejected" };
+      }
+      await repository.setConversationState(
+        env.DB,
+        callback.from?.id || callbackChatId,
+        "awaiting_master_telegram_id",
+        { masterId },
+        15
+      );
+      await answerCallback(telegramApi, callback.id, "Введите Telegram ID");
+      await send(
+        telegramApi,
+        callbackChatId,
+        [
+          `📲 Telegram-уведомления мастера ${master.name}`,
+          "Введите числовой Telegram ID мастера.",
+          "Мастер должен открыть этого бота, нажать Start и отправить /id.",
+          "Чтобы отключить уведомления, отправьте 0.",
+        ].join("\n"),
+        { reply_markup: { keyboard: [[{ text: BUTTONS.cancel }]], resize_keyboard: true } }
+      );
+      return { handled: true, action: "master_telegram_started", masterId };
     }
 
     if (masterAbsencesMatch) {
@@ -1983,6 +2055,19 @@ export async function handleTelegramUpdate(
         callbackChatId,
         `✅ Мастер ${assigned.master_name} назначен на заявку #${requestId}.`
       );
+      if (
+        requestDetails?.assigned_master_id &&
+        Number(requestDetails.assigned_master_id) !== masterId
+      ) {
+        await notifyMaster(
+          requestDetails.master_telegram_user_id,
+          `↩️ Вы сняты с заявки #${requestId}. Назначен другой мастер.`
+        );
+      }
+      await notifyMaster(
+        assigned.master_telegram_user_id,
+        formatMasterAssignmentNotification(assigned)
+      );
       return {
         handled: true,
         action: "request_master_assigned",
@@ -2292,6 +2377,10 @@ export async function handleTelegramUpdate(
         notification,
         { reply_markup: appointmentActionMenu(requestId) }
       );
+      await notifyMaster(
+        serviceRequest.master_telegram_user_id,
+        formatMasterScheduleNotification(serviceRequest)
+      );
 
       return {
         handled: true,
@@ -2339,6 +2428,12 @@ export async function handleTelegramUpdate(
         env.ADMIN_CHAT_ID
       )
     );
+    if (["in_progress", "completed", "cancelled"].includes(nextStatus)) {
+      await notifyMaster(
+        serviceRequest.master_telegram_user_id,
+        formatMasterStatusNotification(serviceRequest)
+      );
+    }
 
     return {
       handled: true,
@@ -2445,6 +2540,16 @@ export async function handleTelegramUpdate(
       userMenu
     );
     return { handled: true, action: "help" };
+  }
+
+  if (command.type === "telegram_id") {
+    await send(
+      telegramApi,
+      chatId,
+      `Ваш Telegram ID: ${message.from.id}`,
+      userMenu
+    );
+    return { handled: true, action: "telegram_id" };
   }
 
   if (
@@ -2578,6 +2683,8 @@ export async function handleTelegramUpdate(
             ? "Добавление мастера отменено."
           : currentState?.step === "awaiting_master_schedule_times"
             ? "Изменение расписания мастера отменено."
+          : currentState?.step === "awaiting_master_telegram_id"
+            ? "Настройка Telegram-уведомлений отменена."
           : currentState?.step === "awaiting_master_absence_dates"
             ? "Добавление отсутствия мастера отменено."
           : currentState?.step?.startsWith("awaiting_appointment_cancel_")
@@ -2721,6 +2828,68 @@ export async function handleTelegramUpdate(
         action: "master_schedule_times_updated",
         masterId,
         slotTimes: validation.value,
+      };
+    }
+
+    if (scheduleState?.step === "awaiting_master_telegram_id") {
+      const masterId = Number(scheduleState.payload?.masterId);
+      const master = await repository.getServiceMaster(env.DB, masterId);
+      const rawId = command.text.trim();
+      if (!master) {
+        await repository.clearConversationState(env.DB, message.from.id);
+        await send(telegramApi, chatId, "Мастер не найден.", userMenu);
+        return { handled: true, action: "master_telegram_rejected" };
+      }
+      if (rawId !== "0" && !/^\d{5,20}$/.test(rawId)) {
+        await send(
+          telegramApi,
+          chatId,
+          "Telegram ID должен содержать от 5 до 20 цифр. Для отключения отправьте 0."
+        );
+        return { handled: true, action: "master_telegram_invalid" };
+      }
+      const updated = await repository.updateServiceMasterTelegramId(
+        env.DB,
+        masterId,
+        rawId === "0" ? null : rawId
+      );
+      if (!updated) {
+        await send(
+          telegramApi,
+          chatId,
+          "Этот Telegram ID уже привязан к другому мастеру или мастер удалён. Введите другой ID."
+        );
+        return { handled: true, action: "master_telegram_rejected" };
+      }
+      await repository.clearConversationState(env.DB, message.from.id);
+      const delivered = updated?.telegram_user_id
+        ? await notifyMaster(
+            updated.telegram_user_id,
+            `✅ Уведомления ServiceFlow AI подключены.\nМастер: ${updated.name}`
+          )
+        : false;
+      await send(
+        telegramApi,
+        chatId,
+        rawId === "0"
+          ? `✅ Telegram-уведомления мастера ${master.name} отключены.`
+          : delivered
+            ? `✅ Telegram мастера ${master.name} подключён. Тестовое сообщение доставлено.`
+            : `⚠️ ID сохранён, но сообщение не доставлено. Мастер должен открыть бота, нажать Start, затем повторите настройку.`,
+        userMenu
+      );
+      const businessSchedule = await repository.getBusinessSchedule(env.DB);
+      await send(
+        telegramApi,
+        chatId,
+        formatMasterSchedule(updated, businessSchedule),
+        { reply_markup: masterScheduleMenu(updated, businessSchedule) }
+      );
+      return {
+        handled: true,
+        action: "master_telegram_updated",
+        masterId,
+        delivered,
       };
     }
 
@@ -2993,6 +3162,10 @@ export async function handleTelegramUpdate(
         serviceRequest.customer_telegram_user_id,
         notification,
         { reply_markup: appointmentActionMenu(requestId) }
+      );
+      await notifyMaster(
+        serviceRequest.master_telegram_user_id,
+        formatMasterScheduleNotification(serviceRequest)
       );
 
       return {

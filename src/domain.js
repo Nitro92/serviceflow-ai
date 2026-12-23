@@ -51,6 +51,10 @@ export function parseCommand(value) {
     return { type: "help" };
   }
 
+  if (name === "id") {
+    return { type: "telegram_id" };
+  }
+
   if (name === "services") {
     return { type: "services" };
   }
@@ -575,6 +579,53 @@ export function formatScheduleNotification(
   ].join("\n");
 }
 
+export function formatMasterAssignmentNotification(request) {
+  return [
+    `👨‍🔧 Вам назначена заявка #${request.id}`,
+    `Клиент: ${request.customer_name || "не указан"}`,
+    `Услуга: ${request.service_name || "не определена"}`,
+    ...(request.scheduled_at
+      ? [`Визит: ${formatVisitDateTime(request.scheduled_at)} (МСК)`]
+      : ["Визит: время ещё не назначено"]),
+    "",
+    request.problem_text,
+  ].join("\n");
+}
+
+export function formatMasterScheduleNotification(
+  request,
+  previousScheduledAt = null
+) {
+  return [
+    previousScheduledAt
+      ? `🔄 Визит по заявке #${request.id} перенесён`
+      : `📅 Назначен визит по заявке #${request.id}`,
+    ...(previousScheduledAt
+      ? [`Было: ${formatVisitDateTime(previousScheduledAt)} (МСК)`]
+      : []),
+    `Стало: ${formatVisitDateTime(request.scheduled_at)} (МСК)`,
+    `Клиент: ${request.customer_name || "не указан"}`,
+    `Услуга: ${request.service_name || "не определена"}`,
+  ].join("\n");
+}
+
+export function formatMasterStatusNotification(request, reason = null) {
+  const labels = {
+    in_progress: "🔧 Заявка принята в работу",
+    completed: "🏁 Работы по заявке завершены",
+    cancelled: "❌ Заявка отменена",
+  };
+  return [
+    labels[request.status] || "Статус заявки изменён",
+    `Заявка: #${request.id}`,
+    `Клиент: ${request.customer_name || request.first_name || "не указан"}`,
+    ...(request.scheduled_at
+      ? [`Визит: ${formatVisitDateTime(request.scheduled_at)} (МСК)`]
+      : []),
+    ...(reason ? [`Причина: ${reason}`] : []),
+  ].join("\n");
+}
+
 export function formatAppointmentReminder(
   requestId,
   scheduledAt,
@@ -735,6 +786,7 @@ export function buildHelpText() {
     "/services — список услуг и демонстрационных цен",
     "/request описание — создать заявку",
     "/myrequests — показать мои заявки",
+    "/id — показать ваш Telegram ID",
     "/help — показать справку",
     "",
     "Пример:",
