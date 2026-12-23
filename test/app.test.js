@@ -76,6 +76,16 @@ function createDependencies() {
         slotTimes: schedule.slotTimes,
       };
     },
+    async updateServiceMasterTelegramId(db, masterId, telegramUserId) {
+      return {
+        id: masterId,
+        name: "Алексей",
+        is_active: 1,
+        telegram_user_id: telegramUserId,
+        workDays: null,
+        slotTimes: null,
+      };
+    },
     async listMasterAbsences() {
       return [];
     },
@@ -239,6 +249,18 @@ test("/services returns repository services", async () => {
     dependencies.messages[0].text,
     /Диагностика/
   );
+});
+
+test("/id returns the sender Telegram ID", async () => {
+  const dependencies = createDependencies();
+  const result = await handleTelegramUpdate(
+    createUpdate("/id"),
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test" },
+    dependencies
+  );
+
+  assert.equal(result.action, "telegram_id");
+  assert.match(dependencies.messages[0].text, /200/);
 });
 
 test("customer can list own requests", async () => {
@@ -833,11 +855,85 @@ test("admin can open a master schedule inherited from the business", async () =>
   assert.equal(result.action, "master_settings");
   assert.match(dependencies.messages[1].text, /общий автосервиса/);
   assert.match(dependencies.messages[1].text, /10:00, 12:00, 14:00, 16:00/);
+  assert.match(dependencies.messages[1].text, /Уведомления: ▫️ не подключены/);
   const buttons = dependencies.messages[1].options.reply_markup.inline_keyboard.flat();
   assert.equal(
     buttons.some((button) => button.callback_data === "master:7:services"),
     true
   );
+  assert.equal(
+    buttons.some((button) => button.callback_data === "master:7:telegram"),
+    true
+  );
+});
+
+test("admin can start Telegram setup for a master", async () => {
+  const dependencies = createDependencies();
+  let state;
+  dependencies.repository.setConversationState = async (...args) => {
+    state = args;
+  };
+
+  const result = await handleTelegramUpdate(
+    {
+      callback_query: {
+        id: "callback-master-telegram",
+        data: "master:7:telegram",
+        from: { id: 999 },
+        message: { message_id: 17, chat: { id: 999 } },
+      },
+    },
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_telegram_started");
+  assert.equal(state[2], "awaiting_master_telegram_id");
+  assert.deepEqual(state[3], { masterId: 7 });
+  assert.match(dependencies.messages.at(-1).text, /нажать Start/);
+});
+
+test("admin connects a master Telegram ID and sends a test message", async () => {
+  const dependencies = createDependencies();
+  dependencies.repository.getConversationState = async () => ({
+    step: "awaiting_master_telegram_id",
+    payload: { masterId: 7 },
+  });
+  let savedId;
+  dependencies.repository.updateServiceMasterTelegramId = async (
+    db,
+    masterId,
+    telegramUserId
+  ) => {
+    savedId = telegramUserId;
+    return {
+      id: masterId,
+      name: "Алексей",
+      is_active: 1,
+      telegram_user_id: telegramUserId,
+      workDays: null,
+      slotTimes: null,
+    };
+  };
+  const update = createUpdate("7777777");
+  update.message.chat.id = 999;
+  update.message.from.id = 999;
+
+  const result = await handleTelegramUpdate(
+    update,
+    { DB: {}, TELEGRAM_BOT_TOKEN: "test", ADMIN_CHAT_ID: "999" },
+    dependencies
+  );
+
+  assert.equal(result.action, "master_telegram_updated");
+  assert.equal(savedId, "7777777");
+  assert.equal(
+    dependencies.messages.some(
+      (message) => message.chatId === "7777777" && /Уведомления/.test(message.text)
+    ),
+    true
+  );
+  assert.equal(result.delivered, true);
 });
 
 test("admin can open and update a master's services", async () => {
@@ -1133,6 +1229,10 @@ test("admin can assign a master to a request", async () => {
     id: 42,
     assigned_master_id: 7,
     master_name: "Алексей",
+    master_telegram_user_id: "7777777",
+    customer_name: "Иван",
+    service_name: "Диагностика",
+    problem_text: "Стук в подвеске",
   });
 
   const result = await handleTelegramUpdate(
@@ -1149,7 +1249,14 @@ test("admin can assign a master to a request", async () => {
   );
 
   assert.equal(result.action, "request_master_assigned");
-  assert.match(dependencies.messages.at(-1).text, /Алексей/);
+  assert.equal(
+    dependencies.messages.some(
+      (message) => message.chatId === 999 && /Алексей/.test(message.text)
+    ),
+    true
+  );
+  assert.equal(dependencies.messages.at(-1).chatId, "7777777");
+  assert.match(dependencies.messages.at(-1).text, /назначена заявка #42/);
 });
 
 test("admin can update appointment change notice", async () => {

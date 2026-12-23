@@ -1,7 +1,44 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { getAdminRequest, listAdminRequestsPage } from "../src/repository.js";
+import {
+  getAdminRequest,
+  listAdminRequestsPage,
+  updateServiceMasterTelegramId,
+} from "../src/repository.js";
+
+test("master Telegram ID can be connected or cleared", async () => {
+  const calls = [];
+  const db = {
+    prepare(sql) {
+      const call = { sql, values: [] };
+      calls.push(call);
+      return {
+        bind(...values) {
+          call.values = values;
+          return this;
+        },
+        async run() {
+          return { meta: { changes: 1 } };
+        },
+        async first() {
+          return {
+            id: 7,
+            name: "Алексей",
+            telegram_user_id: calls.at(-2)?.values[0] || null,
+          };
+        },
+      };
+    },
+  };
+
+  const connected = await updateServiceMasterTelegramId(db, 7, "7777777");
+  assert.deepEqual(calls[0].values, ["7777777", 7, "7777777", "7777777", 7]);
+  assert.equal(connected.telegram_user_id, "7777777");
+
+  await updateServiceMasterTelegramId(db, 7, null);
+  assert.deepEqual(calls[2].values, [null, 7, null, null, 7]);
+});
 
 test("admin can fetch one full request card", async () => {
   let call;
